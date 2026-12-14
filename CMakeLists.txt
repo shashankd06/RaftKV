@@ -1,0 +1,22 @@
+cmake_minimum_required(VERSION 3.24)
+project(RaftKV LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+include(FetchContent)
+set(INSTALL_GTEST OFF)
+set(BUILD_GMOCK OFF)
+FetchContent_Declare(
+    googletest
+    URL https://codeload.github.com/google/googletest/tar.gz/refs/tags/v1.15.2
+    URL_HASH SHA256=7b42b4d6ed48810c5362c265a17faebe90dc2373c885e5216439d37927f02926
+)
+FetchContent_MakeAvailable(googletest)
+
+enable_testing()
+include(GoogleTest)
+add_executable(raftkv_tests tests/smoke_test.cpp)
+target_link_libraries(raftkv_tests PRIVATE GTest::gtest_main)
+gtest_discover_tests(raftkv_tests)
