@@ -30,6 +30,7 @@ add_executable(raftkv_tests
     tests/kv_test.cpp
     tests/read_test.cpp
     tests/checker_test.cpp
+    tests/history_test.cpp
     tools/linearizable.cpp
 )
 target_link_libraries(raftkv_tests PRIVATE raftkv_core GTest::gtest_main)

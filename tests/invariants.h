@@ -40,7 +40,10 @@ public:
         auto commit = node->commitIndex();
         if (commit < history.size() || commit >= log.size()) fail("commit index", id);
         auto ready = node->takeCommitted();
-        history.insert(history.end(), ready.begin(), ready.end());
+        for (const auto& entry : ready) {
+            history.push_back(entry);
+            if (onApply) onApply(id, history.size(), entry);
+        }
         if (history.size() != commit ||
             !std::equal(history.begin(), history.end(), log.begin() + 1))
             fail("apply order", id);
@@ -119,6 +122,7 @@ public:
         }
     }
 
+    std::function<void(int, Counter, const Entry&)> onApply;
     std::vector<HardState> saved;
     std::vector<Log> applied;
     std::map<Counter, int> winners;

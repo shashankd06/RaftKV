@@ -1,5 +1,6 @@
 #pragma once
 #include "tests/invariants.h"
+#include "kv/service.h"
 #include "tests/fault_file.h"
 #include "transport/sim_transport.h"
 #include <memory>
@@ -9,10 +10,21 @@ namespace raftkv {
 
 class Cluster : public Invariants {
 public:
-    Cluster(int size, unsigned seed, std::ostream* trace = nullptr)
+    Cluster(int size, unsigned seed, std::ostream* trace = nullptr, std::string directory = {})
         : Invariants(size), net(seed), size(size), timers(seed + 1),
-          cuts(seed + 3), files(size), nodes(size), trace(trace) {
+          cuts(seed + 3), files(size), directory(std::move(directory)),
+          disks(size), nodes(size), services(size), trace(trace) {
         log("seed", seed, size);
+        if (!this->directory.empty()) {
+            onApply = [this](int id, Counter index, const Entry& entry) {
+                auto result = services[id]->apply(entry);
+                if (services[id]->lastApplied() != index) throw std::logic_error("apply lag");
+                auto [it, first] = results.emplace(index, result);
+                if (!first && (it->second.reply != result.reply ||
+                               it->second.duplicate != result.duplicate))
+                    throw std::logic_error("non-deterministic apply at " + std::to_string(index));
+            };
+        }
         net.afterEvent = [this] { checkNetwork(); };
         for (int i = 0; i < size; ++i) {
             files[i].visit = [this, i](Boundary b) { boundary(i, b); };
@@ -43,7 +55,9 @@ public:
 
     void crash(int id, std::size_t retain = 0) {
         log("crash", id);
+        services[id].reset();
         nodes[id].reset();
+        disks[id].reset();
         net.crash(id);
         files[id].crash(retain);
         check(id, nullptr);
@@ -52,14 +66,19 @@ public:
     void restart(int id) {
         log("start", id, saved[id].term, saved[id].votedFor);
         recovering = true;
+        File* file = &files[id];
+        if (!directory.empty()) {
+            disks[id] = std::make_unique<DiskFile>(directory + "/" + std::to_string(id));
+            file = disks[id].get();
+        }
         nodes[id] = std::make_unique<Replica>(id, size, [this, id] {
             int timeout = timers.range(15, 30);
             log("timeout", id, timeout);
             return timeout;
-        }, files[id], [this, id](const Outbox& out) {
+        }, *file, [this, id](const Outbox& out) {
             // Inspect what a crash at publication would leave, before the
             // transition handler returns and before the simulator sends it.
-            if (!out.empty()) {
+            if (!disks[id] && !out.empty()) {
                 const auto& msg = out.front().message;
                 if ((msg.kind == Kind::VoteReply && msg.granted) ||
                     msg.kind == Kind::RequestVote || msg.kind == Kind::AppendEntries) {
@@ -77,6 +96,7 @@ public:
             }
             published = out;
         });
+        if (disks[id]) services[id] = std::make_unique<Service>(*nodes[id]);
         check(id, nodes[id].get());
         net.restart(id);
         recovering = false;
@@ -116,6 +136,21 @@ public:
 
     Counter term(int id) const { return saved.at(id).term; }
     SimTransport<Message> net;
+    Ticket start(int id, const Args& args) {
+        Ticket ticket;
+        execute(id, [&] { ticket = services.at(id)->start(args); });
+        return ticket;
+    }
+    std::optional<Result> poll(int id, const Ticket& ticket) {
+        auto reply = services.at(id)->poll(ticket);
+        check(id, nodes[id].get());
+        return reply;
+    }
+    void cancel(int id, const Ticket& ticket) {
+        services.at(id)->cancel(ticket);
+        check(id, nodes[id].get());
+    }
+
     void propose(int id, const std::string& command) {
         log("propose", id, command);
         execute(id, [&] { nodes[id]->propose(command); });
@@ -182,11 +217,12 @@ private:
     void packet(const char* event, int from, int to, const Message& msg) {
         log(event, from, to, int(msg.kind), msg.term, msg.token, msg.granted,
             msg.index, msg.logTerm, msg.leaderCommit, msg.entry ? msg.entry->term : 0,
-            msg.entry ? msg.entry->command : "-");
+            msg.entry ? msg.entry->command : "-", msg.readId);
     }
 
     template<class Action>
     void execute(int id, Action action) {
+        published.clear();
         try {
             action();
         } catch (const PowerLoss&) {
@@ -210,7 +246,11 @@ private:
     int size;
     SplitMix64 timers, cuts;
     std::vector<FaultFile> files;
+    std::string directory;
+    std::vector<std::unique_ptr<DiskFile>> disks;
     std::vector<std::unique_ptr<Replica>> nodes;
+    std::vector<std::unique_ptr<Service>> services;
+    std::map<Counter, Result> results;
     Outbox published;
     bool recovering = false;
     Boundary selected = Boundary::BeforeWrite;

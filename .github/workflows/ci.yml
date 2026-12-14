@@ -33,7 +33,8 @@ jobs:
       - name: Hash seed 42
         run: |
           RAFTKV_SEED=42 RAFTKV_TRACE=build/events ./build/raftkv_tests --gtest_filter=Election.SeededSafety
-          sha256sum build/events | tee trace.sha256
+          RAFTKV_SEED=42 RAFTKV_TRACE=build/clients ./build/raftkv_tests --gtest_filter=History.SeededClients
+          sha256sum build/events build/clients | tee trace.sha256
       - uses: actions/upload-artifact@v4
         with:
           name: trace-${{ matrix.name }}
