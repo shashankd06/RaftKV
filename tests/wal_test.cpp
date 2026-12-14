@@ -1,4 +1,5 @@
 #include "tests/fault_file.h"
+#include "transport/splitmix64.h"
 #include <gtest/gtest.h>
 #include <filesystem>
 #include <unistd.h>
@@ -15,7 +16,7 @@ TEST(Wal, EveryByteCutAndResume) {
     wal.persist(a);
     auto prefix = file.stable;
     HardState b{2, 1};
-    b.log.push_back({2, std::string("new\0value", 9)});
+    b.log.push_back({2, std::string("new\0value", 9) + std::to_string(SplitMix64(601).next())});
     wal.persist(b);
     auto suffix = file.stable.substr(prefix.size());
     ASSERT_FALSE(suffix.empty());
@@ -47,7 +48,7 @@ TEST(Wal, BadFinalChecksum) {
     auto good = file.bytes;
     state.log.push_back({2, "payload"});
     wal.persist(state);
-    file.bytes.back() ^= 1;
+    file.bytes.back() ^= 1 << SplitMix64(602).range(0, 7);
     Wal restart(file);
     EXPECT_EQ(file.stable, good);
     EXPECT_EQ(restart.recovered().log.size(), 1u);
@@ -65,9 +66,10 @@ TEST(Wal, CorruptMiddleFailsClosed) {
     auto end = file.bytes.size();
     state.log.push_back({2, "last"});
     wal.persist(state);
+    SplitMix64 rng(603);
     for (auto i = start; i < end; ++i) {
         auto disk = file;
-        disk.bytes[i] ^= 1;
+        disk.bytes[i] ^= 1 << rng.range(0, 7);
         EXPECT_THROW({ Wal restart(disk); }, std::runtime_error) << i;
         EXPECT_EQ(disk.bytes.size(), file.bytes.size());
     }

@@ -6,10 +6,12 @@ import tempfile
 
 os.chdir(Path(__file__).resolve().parents[1])
 source = Path("raft/node.cpp").read_text()
-tests = ["tests/replication_test.cpp"]
+tests = ["tests/replication_test.cpp", "tests/election_test.cpp"]
 cases = [
     ("B", "if (hard.log[index].term != hard.term) continue;", "",
      "Replication.FigureEight", 408),
+    ("B", "if (hard.log[index].term != hard.term) continue;", "", "Election.SeededSafety", 32),
+    ("E", "if (copies > size / 2)", "if (copies >= 1)", "Election.SeededSafety", 1),
     ("E", "if (copies > size / 2)", "if (copies >= 1)", "Replication.MinorityDivergence", 509),
     ("follower bound", "std::min(msg.leaderCommit, end)", "std::min(msg.leaderCommit, last())",
      "Replication.UnverifiedSuffix", 510),

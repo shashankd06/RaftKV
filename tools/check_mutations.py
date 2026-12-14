@@ -1,6 +1,7 @@
 """Build isolated variants after the default build. Never edit the checkout."""
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 
@@ -47,5 +48,11 @@ with tempfile.TemporaryDirectory() as directory:
         print(result.stdout, flush=True)
         if result.returncode != 1 or "[  FAILED  ] " + test not in result.stdout:
             raise RuntimeError(f"Mutation survived or crashed: {name}: {result.stderr}")
-        print("Restored baseline", flush=True)
-        subprocess.run(["build/raftkv_tests", *args], check=True)
+        env = os.environ.copy()
+        if test == chaos:
+            failure = re.search(r"election_test.cpp:\d+: (\d+)$", result.stdout, re.MULTILINE)
+            if not failure:
+                raise RuntimeError("missing seed for " + name)
+            env["RAFTKV_SEED"] = failure.group(1)
+        print("Restored baseline", env.get("RAFTKV_SEED", ""), flush=True)
+        subprocess.run(["build/raftkv_tests", *args], env=env, check=True)
