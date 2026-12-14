@@ -39,12 +39,42 @@ To see the seed count, run the property test directly.
    send heartbeats every 3 ticks. The test records each term's first winner
    and compares every later leadership observation against it.
 
-The property test runs seeds 0–999. Each starts healthy, alternates random
-partitions with healing under loss, delay and duplication, then restores a
-reliable network and checks for a sole leader. A failure reports its seed
-through GoogleTest's scoped trace. Replay on the same toolchain because
-standard library random distributions may differ across implementations.
-Finite schedules cannot prove correctness for every execution.
+The property test runs seeds 0–999. Each starts healthy, then runs six
+rounds with loss, delay, duplication, partitions and one random crash/restart
+per round. After reliable delivery resumes it checks for a sole leader.
+A successful election counts once per term with a leader, including the
+initial election. Unsuccessful campaigns do not count.
+
+### Replay a failure
+
+SplitMix64 supplies unsigned 64-bit values. Rejection sampling removes
+modulo bias without relying on library distributions. The network, timers
+and fault schedule use seeds s, s+1 and s+2. Use a seed from the GoogleTest
+failure trace. For example, compare two runs of seed 42.
+
+```sh
+for run in a b; do
+  RAFTKV_SEED=42 RAFTKV_TRACE=build/42-$run.trace ./build/raftkv_tests --gtest_filter=Election.SeededSafety || exit 1
+done
+sha256sum build/42-*.trace
+cmp build/42-a.trace build/42-b.trace
+```
+
+Each trace line begins with a logical tick and event. State fields are
+node, role, term and vote. Send and receive fields are source, destination,
+message kind, term, token and grant flag. Enum values follow declaration
+order in node.h. Only the randomized test uses these environment variables.
+Leave them unset for a full suite. Finite schedules cannot prove correctness
+for every execution.
+
+### Mutation checks
+
+After the default build, run `python3 tools/check_mutations.py`. It uses
+the default static GoogleTest libraries and compiles temporary variants of
+node.cpp. Each must fail its targeted test and the baseline must pass.
+The vote mutation runs the randomized test. The quorum and PreVote checks
+use directed seeded scenarios because these mechanisms address availability
+and term stability, which a unique-winner assertion alone cannot verify.
 
 ## Planned limits
 
