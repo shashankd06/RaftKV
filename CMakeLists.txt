@@ -24,6 +24,7 @@ add_executable(raftkv_tests
     tests/transport_test.cpp
     tests/node_test.cpp
     tests/election_test.cpp
+    tests/replication_test.cpp
 )
 target_link_libraries(raftkv_tests PRIVATE raftkv_core GTest::gtest_main)
 gtest_discover_tests(raftkv_tests)
