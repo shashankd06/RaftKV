@@ -1,0 +1,148 @@
+#include "storage/replica.h"
+#include "tests/fault_file.h"
+#include <gtest/gtest.h>
+
+namespace raftkv {
+namespace {
+
+// Cut power at the instant the transport could first see the output.
+HardState reboot(FaultFile disk) {
+    disk.visit = [](Boundary) {};
+    disk.crash();
+    Wal recovered(disk);
+    return recovered.recovered();
+}
+
+TEST(Ordering, VoteBeforeReply) {
+    SCOPED_TRACE("seed 611");
+    FaultFile disk;
+    Replica voter(0, 3, [] { return 12; }, disk, [&](const Outbox& out) {
+        ASSERT_TRUE(out.at(0).message.granted);
+        auto image = reboot(disk);
+        EXPECT_EQ(image.term, 7u);
+        EXPECT_EQ(image.votedFor, 1);
+    });
+    voter.receive(1, {Kind::RequestVote, 7});
+    disk.crash();
+    Replica restarted(0, 3, [] { return 12; }, disk, [](const Outbox& out) {
+        EXPECT_FALSE(out.at(0).message.granted);
+    });
+    restarted.receive(2, {Kind::RequestVote, 7});
+}
+
+TEST(Ordering, SelfVoteBeforeCampaign) {
+    SCOPED_TRACE("seed 612");
+    FaultFile disk;
+    Outbox sent;
+    Replica candidate(0, 3, [] { return 12; }, disk, [&](const Outbox& out) {
+        sent = out;
+        if (out.empty()) return;
+        auto image = reboot(disk);
+        if (out.front().message.kind == Kind::PreVote) {
+            EXPECT_EQ(image.term, 0u);
+            EXPECT_EQ(image.votedFor, -1);
+        } else {
+            EXPECT_EQ(image.term, 1u);
+            EXPECT_EQ(image.votedFor, 0);
+        }
+    });
+    for (int i = 0; i < 12; ++i) candidate.tick();
+    ASSERT_EQ(sent.at(0).message.kind, Kind::PreVote);
+    candidate.receive(1, {Kind::PreVoteReply, 0, 1, true});
+    ASSERT_EQ(sent.at(0).message.kind, Kind::RequestVote);
+}
+
+TEST(Ordering, AppendBeforeSuccess) {
+    SCOPED_TRACE("seed 613");
+    FaultFile disk;
+    bool sent = false;
+    Replica follower(0, 3, [] { return 12; }, disk, [&](const Outbox& out) {
+        sent = true;
+        ASSERT_TRUE(out.at(0).message.granted);
+        auto image = reboot(disk);
+        ASSERT_EQ(image.log.size(), 2u);
+        EXPECT_EQ(image.log.back().command, "abc");
+    });
+    Message msg{Kind::AppendEntries, 4};
+    msg.entry = Entry{4, "abc"};
+    follower.receive(1, msg);
+    EXPECT_TRUE(sent);
+}
+
+TEST(Ordering, LeaderSyncBeforeCountingSelf) {
+    SCOPED_TRACE("seed 614");
+    FaultFile disk;
+    Replica leader(0, 3, [] { return 12; }, disk, [&](const Outbox& out) {
+        for (const auto& send : out) {
+            const auto& m = send.message;
+            if (m.kind != Kind::AppendEntries || !m.entry) continue;
+            auto image = reboot(disk);
+            ASSERT_GT(image.log.size(), m.index + 1);
+            EXPECT_EQ(image.log[m.index + 1], *m.entry);
+        }
+    });
+    for (int i = 0; i < 12; ++i) leader.tick();
+    leader.receive(1, {Kind::PreVoteReply, 0, 1, true});
+    leader.receive(1, {Kind::VoteReply, 1, 0, true});
+    leader.receive(1, {Kind::AppendReply, 1, 12, true, 1});
+    ASSERT_EQ(leader.commitIndex(), 1u);
+    leader.propose("durable");
+    leader.receive(1, {Kind::AppendReply, 1, 12, true, 2});
+    ASSERT_EQ(leader.commitIndex(), 2u);
+    EXPECT_EQ(reboot(disk).log, leader.state().log);
+
+    disk.visit = [](Boundary b) { if (b == Boundary::BeforeSync) throw PowerLoss(); };
+    EXPECT_THROW(leader.propose("lost"), PowerLoss);
+    EXPECT_THROW(leader.receive(1, {Kind::AppendReply, 1, 12, true, 3}), std::logic_error);
+    EXPECT_THROW(leader.takeCommitted(), std::logic_error);
+    EXPECT_EQ(reboot(disk).log.size(), 3u);
+}
+
+TEST(Ordering, ConflictReplacementSurvives) {
+    SCOPED_TRACE("seed 615");
+    FaultFile disk;
+    Replica follower(0, 3, [] { return 12; }, disk, [](const Outbox&) {});
+    Message msg{Kind::AppendEntries, 1};
+    msg.entry = Entry{1, "old"};
+    follower.receive(1, msg);
+    auto before = disk.stable;
+    msg.term = 2;
+    msg.entry = Entry{2, "replacement"};
+    follower.receive(2, msg);
+    ASSERT_GT(disk.stable.size(), before.size());
+    EXPECT_EQ(reboot(disk).log, follower.state().log);
+    for (std::size_t n = before.size(); n < disk.stable.size(); ++n) {
+        auto interrupted = disk;
+        interrupted.stable.resize(n);
+        EXPECT_EQ(reboot(interrupted).log.back().command, "old");
+    }
+}
+
+TEST(Ordering, DirectoryBeforeFirstReply) {
+    SCOPED_TRACE("seed 616");
+    FaultFile disk;
+    Replica follower(0, 3, [] { return 12; }, disk, [&](const Outbox&) {
+        EXPECT_TRUE(disk.linked);
+    });
+    follower.receive(1, {Kind::RequestVote, 1});
+    EXPECT_TRUE(disk.linked);
+}
+
+TEST(Ordering, CrashDuringTailRepairAndDirectorySync) {
+    SCOPED_TRACE("seed 617");
+    FaultFile original;
+    Wal wal(original);
+    wal.persist({1, 2});
+    original.stable += "torn";
+    for (auto cut : {Boundary::BeforeWrite, Boundary::AfterWrite, Boundary::BeforeSync,
+                     Boundary::AfterSync, Boundary::BeforeDir, Boundary::AfterDir}) {
+        auto disk = original;
+        disk.crash();
+        disk.visit = [cut](Boundary b) { if (cut == b) throw PowerLoss(); };
+        EXPECT_THROW({ Wal recovery(disk); }, PowerLoss);
+        EXPECT_EQ(reboot(disk).votedFor, 2);
+    }
+}
+
+} // namespace
+} // namespace raftkv
