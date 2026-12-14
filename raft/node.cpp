@@ -5,8 +5,10 @@
 
 namespace raftkv {
 
-Node::Node(int id, int size, Timeout draw, HardState recovered)
-    : id(id), size(size), draw(std::move(draw)), hard(recovered) {
+Node::Node(int id, int size, Timeout draw, HardState recovered, Counter applied)
+    : id(id), size(size), draw(std::move(draw)), hard(std::move(recovered)),
+      committed(applied), delivered(applied) {
+    if (hard.log.empty() || applied > last()) throw std::invalid_argument("invalid recovery");
     if ((size != 3 && size != 5) || id < 0 || id >= size)
         throw std::invalid_argument("expected a member of a 3 or 5 voter group");
     resetTimer();
@@ -22,7 +24,10 @@ void Node::resetTimer() {
 
 void Node::follow(Counter term) {
     // Raft Fig. 2: stepping down in the same term must preserve our vote.
-    if (term > hard.term) hard = {term, -1};
+    if (term > hard.term) {
+        hard.term = term;
+        hard.votedFor = -1;
+    }
     current = Role::Follower;
     heardLeader = false;
     resetTimer();
@@ -30,6 +35,8 @@ void Node::follow(Counter term) {
 
 Outbox Node::broadcast(Message msg) const {
     Outbox out;
+    msg.index = last();
+    msg.logTerm = hard.log.back().term;
     for (int peer = 0; peer < size; ++peer)
         if (peer != id) out.push_back({peer, msg});
     return out;
@@ -37,7 +44,8 @@ Outbox Node::broadcast(Message msg) const {
 
 Outbox Node::startElection() {
     current = Role::Candidate;
-    hard = {hard.term + 1, id};
+    ++hard.term;
+    hard.votedFor = id;
     votes = {id};
     resetTimer();
     return broadcast({Kind::RequestVote, hard.term});
@@ -47,7 +55,11 @@ Outbox Node::lead() {
     current = Role::Leader;
     elected = now;
     contact.assign(size, 0);
-    return broadcast({Kind::AppendEntries, hard.term, now});
+    next.assign(size, last() + 1);
+    matched.assign(size, 0);
+    // Section 5.4.2: establish a current-term commitment even without clients.
+    hard.log.push_back({hard.term, ""});
+    return replicate();
 }
 
 bool Node::hasQuorum() const {
@@ -63,7 +75,7 @@ Outbox Node::tick() {
     if (current == Role::Leader) {
         if (!hasQuorum()) follow(hard.term);
         else if ((now - elected) % heartbeatInterval == 0)
-            return broadcast({Kind::AppendEntries, hard.term, now});
+            return replicate();
         return {};
     }
     if (now < deadline) return {};
@@ -80,7 +92,7 @@ Outbox Node::receive(int from, Message msg) {
     if (from < 0 || from >= size || from == id) return {};
 
     if (msg.kind == Kind::PreVote) {
-        bool willing = msg.term >= hard.term && current != Role::Leader && !heardLeader;
+        bool willing = msg.term >= hard.term && current != Role::Leader && !heardLeader && upToDate(msg);
         return {{from, {Kind::PreVoteReply, hard.term, msg.token, willing}}};
     }
     if (msg.term > hard.term) follow(msg.term);
@@ -94,8 +106,7 @@ Outbox Node::receive(int from, Message msg) {
         }
         break;
     case Kind::RequestVote: {
-        // All Phase 1 logs are empty, so every candidate is equally up to date.
-        bool grant = sameTerm && (hard.votedFor == -1 || hard.votedFor == from);
+        bool grant = sameTerm && (hard.votedFor == -1 || hard.votedFor == from) && upToDate(msg);
         if (grant) {
             hard.votedFor = from;
             resetTimer();
@@ -109,20 +120,101 @@ Outbox Node::receive(int from, Message msg) {
         }
         break;
     case Kind::AppendEntries:
-        if (sameTerm) {
-            follow(msg.term);
-            heardLeader = true;
-        }
-        return {{from, {Kind::AppendReply, hard.term, msg.token, sameTerm}}};
+        if (sameTerm) return append(from, msg);
+        return {{from, {Kind::AppendReply, hard.term, msg.token, false, msg.index}}};
     case Kind::AppendReply:
-        // Use our own send tick. Replaying an old reply cannot renew contact.
-        if (current == Role::Leader && sameTerm && msg.granted && msg.token <= now)
-            contact[from] = std::max(contact[from], msg.token);
+        if (current == Role::Leader && sameTerm) return acknowledge(from, msg);
         break;
     case Kind::PreVote:
         break; // Handled before term comparison.
     }
     return {};
+}
+
+bool Node::upToDate(const Message& msg) const {
+    if (msg.logTerm != hard.log.back().term) return msg.logTerm > hard.log.back().term;
+    return msg.index >= last();
+}
+
+Outbox Node::propose(std::string command) {
+    if (current != Role::Leader || command.empty()) return {};
+    hard.log.push_back({hard.term, std::move(command)});
+    return replicate();
+}
+
+Message Node::appendFor(int peer) const {
+    Counter prev = next[peer] - 1;
+    Message msg{Kind::AppendEntries, hard.term, now, false, prev, hard.log[prev].term, committed};
+    if (prev < last()) msg.entry = hard.log[prev + 1];
+    return msg;
+}
+
+Outbox Node::replicate() const {
+    Outbox out;
+    for (int peer = 0; peer < size; ++peer)
+        if (peer != id) out.push_back({peer, appendFor(peer)});
+    return out;
+}
+
+Outbox Node::append(int from, const Message& msg) {
+    follow(msg.term);
+    heardLeader = true;
+    Message reply{Kind::AppendReply, hard.term, msg.token, false, msg.index};
+    if (msg.index > last() || hard.log[msg.index].term != msg.logTerm)
+        return {{from, reply}};
+
+    // A delayed shorter RPC proves only its own prefix. It cannot erase or
+    // commit an unverified suffix (Raft Figure 2, AppendEntries steps 3-5).
+    Counter end = msg.index;
+    if (msg.entry) {
+        ++end;
+        if (end <= last() && hard.log[end].term != msg.entry->term) {
+            if (end <= committed) throw std::logic_error("committed conflict");
+            hard.log.resize(end);
+        }
+        if (end > last()) hard.log.push_back(*msg.entry);
+    }
+    committed = std::max(committed, std::min(msg.leaderCommit, end));
+    reply.granted = true;
+    reply.index = end;
+    return {{from, reply}};
+}
+
+Outbox Node::acknowledge(int from, const Message& msg) {
+    if (msg.token <= now) contact[from] = std::max(contact[from], msg.token);
+    if (!msg.granted) {
+        // Ignore delayed failures for probes already superseded by success.
+        if (msg.index == next[from] - 1 && msg.index > matched[from]) {
+            --next[from];
+            return {{from, appendFor(from)}};
+        }
+    } else if (msg.index > matched[from] && msg.index <= last()) {
+        matched[from] = msg.index;
+        next[from] = msg.index + 1;
+        advanceCommit();
+        if (next[from] <= last()) return {{from, appendFor(from)}};
+    }
+    return {};
+}
+
+void Node::advanceCommit() {
+    for (Counter index = last(); index > committed; --index) {
+        // Figure 8: an older entry on a majority can still be overwritten.
+        if (hard.log[index].term != hard.term) continue;
+        int copies = 1;
+        for (int peer = 0; peer < size; ++peer)
+            if (peer != id && matched[peer] >= index) ++copies;
+        if (copies > size / 2) {
+            committed = index;
+            return;
+        }
+    }
+}
+
+std::vector<Entry> Node::takeCommitted() {
+    std::vector<Entry> ready;
+    while (delivered < committed) ready.push_back(hard.log[++delivered]);
+    return ready;
 }
 
 } // namespace raftkv

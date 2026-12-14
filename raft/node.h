@@ -2,6 +2,8 @@
 #include <cstdint>
 #include <functional>
 #include <set>
+#include <optional>
+#include <string>
 #include <vector>
 
 namespace raftkv {
@@ -10,26 +12,47 @@ using Counter = std::uint64_t;
 enum class Role { Follower, PreCandidate, Candidate, Leader };
 enum class Kind { PreVote, PreVoteReply, RequestVote, VoteReply, AppendEntries, AppendReply };
 
+struct Entry {
+    Counter term;
+    std::string command; // Empty is reserved for the leader's no-op.
+    bool operator==(const Entry& other) const {
+        return term == other.term && command == other.command;
+    }
+};
+
 struct Message {
     Kind kind;
     Counter term; // Actual term, even on PreVote. The probe asks about term + 1.
     Counter token = 0; // Probe attempt or heartbeat send tick, echoed by the receiver.
     bool granted = false;
+    // Vote: candidate tail. Append: preceding entry. Reply: matched or rejected index.
+    Counter index = 0;
+    Counter logTerm = 0;
+    Counter leaderCommit = 0;
+    std::optional<Entry> entry;
+
 };
 struct Send { int to; Message message; };
 using Outbox = std::vector<Send>;
-struct HardState { Counter term = 0; int votedFor = -1; };
+struct HardState {
+    Counter term = 0;
+    int votedFor = -1;
+    std::vector<Entry> log{{0, ""}}; // Index zero is a permanent common prefix.
+};
 
 class Node {
 public:
     using Timeout = std::function<int()>;
     static constexpr int heartbeatInterval = 3;
 
-    Node(int id, int size, Timeout draw, HardState recovered = {});
+    Node(int id, int size, Timeout draw, HardState recovered = {}, Counter applied = 0);
     Outbox tick();
     Outbox receive(int from, Message msg);
     Role role() const { return current; }
-    HardState state() const { return hard; }
+    Outbox propose(std::string command);
+    Counter commitIndex() const { return committed; }
+    std::vector<Entry> takeCommitted();
+    const HardState& state() const { return hard; }
 
 private:
     void resetTimer();
@@ -37,6 +60,13 @@ private:
     Outbox broadcast(Message msg) const;
     Outbox startElection();
     Outbox lead();
+    Counter last() const { return hard.log.size() - 1; }
+    bool upToDate(const Message& msg) const;
+    Message appendFor(int peer) const;
+    Outbox replicate() const;
+    Outbox append(int from, const Message& msg);
+    Outbox acknowledge(int from, const Message& msg);
+    void advanceCommit();
     bool hasQuorum() const;
 
     int id, size;
@@ -48,6 +78,8 @@ private:
     std::set<int> votes;
     std::vector<Counter> contact;
     Counter elected = 0;
+    Counter committed = 0, delivered = 0;
+    std::vector<Counter> next, matched;
 };
 
 } // namespace raftkv

@@ -68,3 +68,42 @@ TEST(Node, ReplayedHeartbeatReplyCannotExtendQuorum) {
 }
 
 } // namespace raftkv
+
+namespace raftkv {
+
+TEST(Node, RejectWrongPrefixAndPreserveMatchingSuffix) {
+    Node n(1, 3, [] { return 15; });
+    Message append{Kind::AppendEntries, 3};
+    append.entry = Entry{1, "first"};
+    ASSERT_TRUE(n.receive(0, append).at(0).message.granted);
+    append.index = 1;
+    append.logTerm = 2;
+    append.entry = Entry{3, "second"};
+    EXPECT_FALSE(n.receive(0, append).at(0).message.granted);
+    append.logTerm = 1;
+    ASSERT_TRUE(n.receive(0, append).at(0).message.granted);
+    append.entry.reset();
+    append.leaderCommit = 2;
+    n.receive(0, append);
+    EXPECT_EQ(n.state().log.size(), 3u);
+    EXPECT_EQ(n.commitIndex(), 1u);
+    EXPECT_EQ(n.takeCommitted(), (std::vector<Entry>{{1, "first"}}));
+    EXPECT_TRUE(n.takeCommitted().empty());
+}
+
+TEST(Node, VoteOrdersByLastTermThenLength) {
+    HardState state{3, -1};
+    state.log.push_back({3, "x"});
+    Node n(1, 3, [] { return 15; }, state);
+    Message vote{Kind::RequestVote, 4};
+    vote.index = 10;
+    vote.logTerm = 2;
+    EXPECT_FALSE(n.receive(0, vote).at(0).message.granted);
+    vote.index = 0;
+    vote.logTerm = 3;
+    EXPECT_FALSE(n.receive(0, vote).at(0).message.granted);
+    vote.index = 1;
+    EXPECT_TRUE(n.receive(0, vote).at(0).message.granted);
+}
+
+} // namespace raftkv
