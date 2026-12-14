@@ -3,11 +3,11 @@
 RaftKV is a C++17 project for learning how to build a replicated, sharded
 in-memory key-value store. Start with [the design](docs/DESIGN.md).
 
-**Phase 2** implements elections, replication, commitment and ordered
-delivery in simulation. Restart tests preserve term, vote, log and applied
-history in simulator memory. There is no disk persistence, server, KV engine
-or client protocol yet. The simulation cannot detect torn writes or fsync
-ordering violations.
+**Phase 3** implements simulated Raft replication and crash recovery with a
+CRC32 write-ahead log. The same storage adapter supports a POSIX file or
+an injected fault model. The WAL grows without compaction and recovery
+currently reads the entire file. There is no server, snapshot, client
+protocol or KV engine yet. Applied commands are an ordered test history.
 
 ## Build and test
 
@@ -49,9 +49,12 @@ To see the seed count, run the property test directly.
 
 The [property test](tests/election_test.cpp) runs seeds 0–999. Each starts
 healthy, isolates a leader with an uncommitted proposal and allows a new
-leader to replace that suffix. It then runs six
+leader to replace that suffix. It forces power cuts before and after
+writes and fsyncs, then runs six
 rounds with loss, delay, duplication, partitions and one random crash/restart
-per round. After healing, the test requires a sole leader, a final committed
+per round plus further storage interruptions. Separate crash images
+exercise every file boundary. See the [durability contract](docs/DESIGN.md#phase-3-durability-contract)
+for ordering, failure and restart semantics. After healing, the test requires a sole leader, a final committed
 write and identical applied histories on every node. The commit count is
 the length of one converged history, including no-ops and excluding the
 index-zero sentinel. The conflict count is per seed, including the forced
@@ -62,8 +65,9 @@ initial election. Unsuccessful campaigns do not count.
 ### Replay a failure
 
 SplitMix64 supplies unsigned 64-bit values. Rejection sampling removes
-modulo bias without relying on library distributions. The network, timers
-and fault schedule use seeds s, s+1 and s+2. Use a seed from the GoogleTest
+modulo bias without relying on library distributions. The network, timers,
+fault schedule and byte cuts use seeds s through s+3. CI compares the
+seed-42 SHA-256 digests from GCC and Clang/libc++. Use a seed from the GoogleTest
 failure trace. For example, compare two runs of seed 42.
 
 ```sh
@@ -90,6 +94,27 @@ node.cpp. Each must fail its targeted test and the baseline must pass.
 The vote and replication mutations run the randomized test. The quorum and PreVote checks
 use directed seeded scenarios because these mechanisms address availability
 and term stability, which a unique-winner assertion alone cannot verify.
+
+Run these after the default build. The second suite turns off both
+direct quorum assertions in a temporary checker and requires an actual
+State Machine Safety violation. The third injects publication, fsync,
+CRC, tail-repair and conflict-replacement errors. Each restored control
+must pass. Python 3 and the default static GoogleTest build are required.
+
+```sh
+python3 tools/check_mutations.py
+python3 tools/check_divergence.py
+python3 tools/check_storage_mutations.py
+```
+
+### Sanitizers
+
+```sh
+cmake -B build/san -DFETCHCONTENT_SOURCE_DIR_GOOGLETEST="$PWD/build/_deps/googletest-src" \
+  -DCMAKE_CXX_FLAGS="-O1 -g1 -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all"
+cmake --build build/san -j 3
+ctest --test-dir build/san --output-on-failure
+```
 
 ## Planned limits
 

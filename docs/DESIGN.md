@@ -129,20 +129,20 @@ Consensus Algorithm*, Figure 3 and Sections 5.2 through 5.4.
 
 The [Figure 8 test](../tests/replication_test.cpp) uses five voters, numbered
 S1 through S5 here. See [Raft section 5.4.2](https://raft.github.io/raft.pdf).
-The entries in this test are actual election no-ops, distinguished by term.
+We include distinct proposed commands to make an incorrect commit visible.
 
-1. All nodes share index 1. S1 leads term 2 and replicates index 2 only to
-   S2. Two copies cannot commit it.
-2. S5 wins term 3 with S3 and S4. Its conflicting index 2 stays local.
-3. S1 wins term 4 with S2 and S3. S2 also gets S1's new term-4 no-op at
-   index 3. S3 receives only index 2. S1 now knows of three copies of the
-   term-2 entry and only two of its term-4 entry.
-4. If S1 fails here, S5 can win term 5 with S3 and S4. S3 votes for S5
-   because its last term 3 beats S3's last term 2. S5 overwrites S3's index 2.
-   Returning success for that index in step 3 would have been unsafe.
-5. In the other branch S3 first acknowledges index 3 in term 4. That
-   current-term majority commits both indexes. Any new election needs a
-   voter from that majority. S5's term-3 tail is now too old to win.
+1. All nodes share index 1. S1 leads term 2. Only S1 and S2 hold the
+   term-2 no-op at index 2 and alpha at index 3.
+2. S5 wins term 3 with S3 and S4. Its own no-op and beta stay local.
+3. S1 wins term 4 with S2 and S3. S2 gets the new term-4 no-op at
+   index 4. S3 receives only the term-2 entries. Three nodes hold alpha,
+   but only two have index 4. Counting the three copies would let S1
+   apply alpha prematurely.
+4. S5 can win term 5 with S3 and S4 because its tail term 3 beats term 2.
+   Its branch replaces both term-2 entries and commits beta at index 3.
+   The mutation exposes two different commands applied at the same index.
+5. In the safe alternative S3 first acknowledges index 4 in term 4.
+   That majority indirectly commits alpha and prevents S5's older log winning.
 
 The harness restarts the processes between directed campaigns to discard
 recent leader contact. It preserves logs, votes and applied entries and
@@ -152,6 +152,65 @@ that network-only events never advance log lengths or commit indexes.
 Unchanged pairs retain their previous checks. The checker counts physical
 copies independently of leader acknowledgements and saves every elected
 leader's log to test completeness even after a later step-down.
+
+## Phase 3 durability contract
+
+[Replica](../storage/replica.cpp) is a synchronous adapter around the pure
+Raft core. Run a single transition, persist the resulting changes, then
+publish the outbox. Until that completes, the driver blocks all later
+input and application. A failed transition requires destruction and
+recovery. Even a transition with no outbound messages passes the barrier.
+
+| Effect | Required durability before releasing it | Reason |
+| --- | --- | --- |
+| PreVote probe or grant | No vote is cast. A pure probe changes no hard state. | Speculation cannot consume a vote. |
+| Real RequestVote after PreVote | New term and self-vote together | A candidate must remember its own vote on reboot. |
+| Vote reply | Any new term and the granted vote, including a vote in the same term | A second candidate cannot obtain that vote after a crash. |
+| Higher term on any real message or reply | New term and cleared or replaced vote before the next outward effect | Prevent rollback even when the response is negative or absent. |
+| AppendEntries success | Term, vote and any replacement suffix in one synced record | An acknowledged copy must survive and the discarded suffix must stay discarded. |
+| Leader replication, including election no-op | Local entry before sending and before processing the next acknowledgement | The synchronous driver ensures that any local copy counted as one vote for commitment is durable. |
+| Application | Finish the storage barrier before draining committed entries | A failed write must never escape as an applied change. |
+
+### File format and repair
+
+[WAL](../storage/wal.cpp) stores a sequence of little-endian records. The
+header contains a 32-bit body length, its bitwise complement and CRC32 of the
+body. The body contains the term (64 bits), votedFor plus one (32 bits, zero
+means no vote), and retained log length including the sentinel (64 bits).
+An optional entry adds its term (64 bits) and the remaining raw command
+bytes. One core transition can replace a suffix and append at most one entry.
+The old bytes stay in the file. A complete replacement record atomically
+changes the logical suffix on replay.
+
+Recovery scans from the beginning. Discard a partial final header or body,
+or a final body with bad CRC, truncate to the last valid offset and sync
+before reuse. Reject bad length complements, invalid transitions or an
+interior checksum failure. Never scan forward looking for another record.
+A full last record surviving an interrupted fsync is valid and is synced
+again on open. The POSIX adapter opens one WAL in an existing directory.
+It syncs both the file and parent directory before use, including first
+creation. No Phase 3 path renames a file. Any future rename must also
+sync its destination directory before relying on it.
+
+### Crash and restart
+
+Only term, vote and log are recovered. A new follower starts with zero
+commit and delivery indexes, empty election and replication tracking and
+an empty state machine. An up-to-date heartbeat or new commitment drives
+replay. Commit monotonicity is per process lifetime. The checker separately
+retains the longest observed applied sequence across lifetimes and verifies
+replay against it. The driver cannot access that test history.
+
+The injected file separates staged bytes from the fsynced prefix. At
+each write and sync boundary the test recovers a separate crash image
+with unsynced bytes dropped. Selected live transitions also stop at those
+boundaries and retain a seeded prefix of an incomplete append, from zero
+through the entire record. Directed tests enumerate all byte cuts of
+sample records and interrupt tail repair and directory sync. The simulated
+network can retain packets sent before the crash. Tests check term and
+vote history, committed physical majorities, leader histories, log
+matching and applied prefixes. They do not simulate arbitrary sector
+reordering, permanent media failure or lying storage controllers.
 
 ## Request and recovery paths
 
