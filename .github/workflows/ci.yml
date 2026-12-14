@@ -12,15 +12,17 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - cxx: g++
+          - name: gcc
+            cxx: g++
             flags: ""
-          - cxx: clang++
+          - name: clang
+            cxx: clang++
             flags: "-stdlib=libc++"
     env:
       CXX: ${{ matrix.cxx }}
       CXXFLAGS: ${{ matrix.flags }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Install libc++
         if: matrix.cxx == 'clang++'
         run: sudo apt-get update && sudo apt-get install -y libc++-dev libc++abi-dev
@@ -28,3 +30,21 @@ jobs:
         run: cmake -B build && cmake --build build && ctest --test-dir build
         env:
           CTEST_OUTPUT_ON_FAILURE: "1"
+      - name: Hash seed 42
+        run: |
+          RAFTKV_SEED=42 RAFTKV_TRACE=build/events ./build/raftkv_tests --gtest_filter=Election.SeededSafety
+          sha256sum build/events | tee trace.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: trace-${{ matrix.name }}
+          path: trace.sha256
+
+  replay:
+    needs: test
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+      - name: Require identical GCC and Clang trace hashes
+        run: |
+          cat trace-{gcc,clang}/trace.sha256
+          cmp trace-gcc/trace.sha256 trace-clang/trace.sha256
