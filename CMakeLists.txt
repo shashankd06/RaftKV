@@ -17,7 +17,12 @@ FetchContent_MakeAvailable(googletest)
 
 enable_testing()
 include(GoogleTest)
-add_executable(raftkv_tests tests/smoke_test.cpp tests/transport_test.cpp)
-target_include_directories(raftkv_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(raftkv_tests PRIVATE GTest::gtest_main)
+add_library(raftkv_core raft/node.cpp)
+target_include_directories(raftkv_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+add_executable(raftkv_tests
+    tests/smoke_test.cpp
+    tests/transport_test.cpp
+    tests/node_test.cpp
+)
+target_link_libraries(raftkv_tests PRIVATE raftkv_core GTest::gtest_main)
 gtest_discover_tests(raftkv_tests)
