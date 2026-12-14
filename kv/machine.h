@@ -10,6 +10,7 @@ using Args = std::vector<std::string>;
 struct Result {
     std::string reply;
     bool duplicate = false;
+    int leader = -1;
 };
 
 std::string encode(const Args& args);

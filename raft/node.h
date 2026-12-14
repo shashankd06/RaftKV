@@ -51,6 +51,7 @@ public:
     Node(int id, int size, Timeout draw, HardState recovered = {});
     Outbox tick();
     Outbox receive(int from, Message msg);
+    int leaderHint() const { return knownLeader; }
     Role role() const { return current; }
     Outbox propose(std::string command);
     Outbox beginRead(Counter& context);
@@ -76,6 +77,7 @@ private:
     bool hasQuorum() const;
 
     int id, size;
+    int knownLeader = -1;
     Timeout draw;
     HardState hard;
     Role current = Role::Follower;

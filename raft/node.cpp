@@ -27,6 +27,7 @@ void Node::follow(Counter term) {
         hard.term = term;
         hard.votedFor = -1;
     }
+    knownLeader = -1;
     reads.clear();
     current = Role::Follower;
     heardLeader = false;
@@ -52,6 +53,7 @@ Outbox Node::startElection() {
 }
 
 Outbox Node::lead() {
+    knownLeader = id;
     current = Role::Leader;
     elected = now;
     contact.assign(size, 0);
@@ -81,6 +83,7 @@ Outbox Node::tick() {
     if (now < deadline) return {};
 
     // Probe without inflating the term while cut off from a majority.
+    knownLeader = -1;
     current = Role::PreCandidate;
     heardLeader = false;
     votes = {id};
@@ -158,6 +161,7 @@ Outbox Node::replicate() const {
 
 Outbox Node::append(int from, const Message& msg) {
     follow(msg.term);
+    knownLeader = from;
     heardLeader = true;
     Message reply{Kind::AppendReply, hard.term, msg.token, false, msg.index};
     if (msg.index > last() || hard.log[msg.index].term != msg.logTerm)

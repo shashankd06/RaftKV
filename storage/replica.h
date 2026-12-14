@@ -16,6 +16,7 @@ public:
     void receive(int from, const Message& message);
     void propose(const std::string& command);
     const HardState& state() const { return core.state(); }
+    int leaderHint() const { return core.leaderHint(); }
     Role role() const { return core.role(); }
     Counter commitIndex() const { return core.commitIndex(); }
     std::vector<Entry> takeCommitted();

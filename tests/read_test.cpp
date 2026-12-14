@@ -47,8 +47,10 @@ TEST(Read, NeedsCurrentTerm) {
 
 TEST(Read, RejectFollower) {
     Fixture f(712);
+    f.node.receive(2, {Kind::AppendEntries, 3});
     auto ticket = f.api.start({"GET","a"});
     EXPECT_EQ(f.api.poll(ticket).value().reply, "-NOTLEADER");
+    EXPECT_EQ(f.api.poll(ticket).value().leader, 2);
     auto write = f.api.start({"INCR","a"});
     EXPECT_EQ(f.api.poll(write).value().reply, "-NOTLEADER");
     auto invalid = f.api.start({"RAFTKV.REQ","c","1","GET","a"});
@@ -86,6 +88,27 @@ TEST(Read, WaitForApplication) {
     f.apply();
     EXPECT_EQ(f.api.poll(set).value().reply, "+OK");
     EXPECT_EQ(f.api.poll(read).value().reply, "$new");
+}
+
+TEST(Read, PlainAndWrappedRetries) {
+    Fixture f(716);
+    f.elect();
+    f.ack(1);
+    f.apply();
+    auto write = [&](const Args& request) {
+        auto ticket = f.api.start(request);
+        EXPECT_EQ(f.node.state().log.back().command, encode(request));
+        f.ack(ticket->index);
+        f.apply();
+        return f.api.poll(ticket).value();
+    };
+    Args wrapped{"RAFTKV.REQ","alice","42","INCR","a"};
+    EXPECT_EQ(write(wrapped).reply, ":1");
+    EXPECT_EQ(write({"INCR","a"}).reply, ":2");
+    EXPECT_EQ(write({"INCR","a"}).reply, ":3");
+    auto result = write(wrapped);
+    EXPECT_TRUE(result.duplicate);
+    EXPECT_EQ(result.reply, ":1");
 }
 
 TEST(Read, AbortOnStepDown) {
