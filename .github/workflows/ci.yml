@@ -8,8 +8,22 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - cxx: g++
+            flags: ""
+          - cxx: clang++
+            flags: "-stdlib=libc++"
+    env:
+      CXX: ${{ matrix.cxx }}
+      CXXFLAGS: ${{ matrix.flags }}
     steps:
       - uses: actions/checkout@v4
+      - name: Install libc++
+        if: matrix.cxx == 'clang++'
+        run: sudo apt-get update && sudo apt-get install -y libc++-dev libc++abi-dev
       - name: Configure, build and test
         run: cmake -B build && cmake --build build && ctest --test-dir build
         env:
