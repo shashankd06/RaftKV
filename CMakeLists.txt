@@ -17,7 +17,7 @@ FetchContent_MakeAvailable(googletest)
 
 enable_testing()
 include(GoogleTest)
-add_library(raftkv_core raft/node.cpp storage/wal.cpp storage/disk_file.cpp storage/replica.cpp)
+add_library(raftkv_core raft/node.cpp storage/wal.cpp storage/disk_file.cpp storage/replica.cpp kv/machine.cpp)
 target_include_directories(raftkv_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 add_executable(raftkv_tests
     tests/smoke_test.cpp
@@ -27,6 +27,7 @@ add_executable(raftkv_tests
     tests/replication_test.cpp
     tests/wal_test.cpp
     tests/ordering_test.cpp
+    tests/kv_test.cpp
 )
 target_link_libraries(raftkv_tests PRIVATE raftkv_core GTest::gtest_main)
 gtest_discover_tests(raftkv_tests)
