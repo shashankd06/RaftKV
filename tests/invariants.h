@@ -1,6 +1,7 @@
 #pragma once
 #include "raft/node.h"
 #include <algorithm>
+#include <gtest/gtest.h>
 #include <map>
 #include <stdexcept>
 
@@ -17,6 +18,7 @@ public:
         ++events;
         if (!node) {
             leading[id] = false;
+            applied[id].clear();
             return; // Crash leaves the last durable image in comparisons.
         }
         const auto& state = node->state();
@@ -79,8 +81,22 @@ public:
                 }
             }
         }
-        if (commit >= certified.size()) fail("commit without current-term quorum", id);
-        if (!ready.empty() && !std::equal(history.begin(), history.end(), certified.begin() + 1))
+        // Keep a test-only record across restarts. Never feed it into Node.
+        if (!ready.empty()) {
+            if (!prefix(observed, history) && !prefix(history, observed)) {
+                auto describe = [](const Log& entries) {
+                    std::string result;
+                    for (const auto& entry : entries)
+                        result += " [" + std::to_string(entry.term) + "," + entry.command + "]";
+                    return result;
+                };
+                ADD_FAILURE() << ("State Machine Safety: previously applied" +
+                    describe(observed) + " vs node " + std::to_string(id) + describe(history));
+            }
+            else if (history.size() > observed.size()) observed = history;
+        }
+        if (verifyQuorum && commit >= certified.size()) fail("commit without current-term quorum", id);
+        if (verifyQuorum && !ready.empty() && !std::equal(history.begin(), history.end(), certified.begin() + 1))
             fail("applied outside committed prefix", id);
         if (changed || elected) {
             for (const auto& [term, initial] : electedLogs)
@@ -106,6 +122,8 @@ private:
     }
     std::vector<bool> leading;
     std::map<Counter, Log> electedLogs;
+    static constexpr bool verifyQuorum = true;
+    Log observed;
     Log certified{{0, ""}};
     std::vector<Counter> certifiedIn{0};
 };

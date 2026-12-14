@@ -5,10 +5,9 @@
 
 namespace raftkv {
 
-Node::Node(int id, int size, Timeout draw, HardState recovered, Counter applied)
-    : id(id), size(size), draw(std::move(draw)), hard(std::move(recovered)),
-      committed(applied), delivered(applied) {
-    if (hard.log.empty() || applied > last()) throw std::invalid_argument("invalid recovery");
+Node::Node(int id, int size, Timeout draw, HardState recovered)
+    : id(id), size(size), draw(std::move(draw)), hard(std::move(recovered)) {
+    if (hard.log.empty()) throw std::invalid_argument("invalid recovery");
     if ((size != 3 && size != 5) || id < 0 || id >= size)
         throw std::invalid_argument("expected a member of a 3 or 5 voter group");
     resetTimer();

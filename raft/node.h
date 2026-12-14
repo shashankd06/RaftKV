@@ -45,7 +45,7 @@ public:
     using Timeout = std::function<int()>;
     static constexpr int heartbeatInterval = 3;
 
-    Node(int id, int size, Timeout draw, HardState recovered = {}, Counter applied = 0);
+    Node(int id, int size, Timeout draw, HardState recovered = {});
     Outbox tick();
     Outbox receive(int from, Message msg);
     Role role() const { return current; }

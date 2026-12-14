@@ -43,40 +43,97 @@ TEST(Replication, FigureEight) {
         for (int peer : {1, 2, 3, 4}) exchange(c, 0, peer, first);
         auto second = campaign(c, 0, 1, 2, 4);
         exchange(c, 0, 1, second);
-        ASSERT_EQ(c.applied[0].size(), 1u);
+        exchange(c, 0, 1, c.proposeOne(0, "alpha"));
+        ASSERT_TRUE(c.applied[0].empty());
 
         // 8b. S5 wins with S3 and S4 and keeps its (2,3) private.
         campaign(c, 4, 2, 3, 0);
+        c.proposeOne(4, "beta");
         ASSERT_EQ(c.saved[4].log.at(2).term, 3u);
 
-        // 8c. S1 wins again. S3 rejects prev=(2,2), then receives only
-        // the term-2 entry. Keep the term-4 no-op in flight.
+        // 8c. S1 wins again. S3 backs up to index 1, then receives
+        // both term-2 entries. Keep the term-4 no-op in flight.
         auto fourth = campaign(c, 0, 1, 2, 4);
-        // S2 acknowledges through index 3. Only two copies of the no-op exist.
+        // S2 acknowledges through index 4. Only two copies of the no-op exist.
         exchange(c, 0, 1, fourth);
         auto retry = exchange(c, 0, 2, fourth);
+        retry = exchange(c, 0, 2, retry);
         ASSERT_EQ(to(retry, 2).index, 1u);
         auto pending = exchange(c, 0, 2, retry);
+        pending = exchange(c, 0, 2, pending);
         ASSERT_EQ(c.saved[2].log.at(2).term, 2u);
-        ASSERT_EQ(c.applied[0].size(), 1u);
+        // Do not stop a mutated run here. Observe the later conflicting apply.
+        auto earlier = c.applied[0];
         ASSERT_EQ(to(pending, 2).entry.value().term, 4u);
 
         if (commitNoOp) {
             // 8e. A current-term majority indirectly commits index 2.
             exchange(c, 0, 2, pending);
-            ASSERT_EQ(c.applied[0].size(), 3u);
+            ASSERT_EQ(c.applied[0].size(), 4u);
             EXPECT_EQ(c.applied[0][1].term, 2u);
-            EXPECT_EQ(c.applied[0][2].term, 4u);
-            EXPECT_TRUE(c.applied[0][2].command.empty());
+            EXPECT_EQ(c.applied[0][2].command, "alpha");
+            EXPECT_EQ(c.applied[0][3].term, 4u);
+            EXPECT_TRUE(c.applied[0][3].command.empty());
         } else {
             // 8d. S5 can win term 5 and replace S3's uncommitted index 2.
             auto fifth = campaign(c, 4, 2, 3);
-            auto repair = exchange(c, 4, 2, fifth);
-            exchange(c, 4, 2, repair);
+            for (int peer : {2, 3}) {
+                auto rpc = fifth;
+                while (!rpc.empty()) rpc = exchange(c, 4, peer, rpc);
+            }
+            ASSERT_EQ(c.applied[4].at(2).command, "beta");
             EXPECT_EQ(c.saved[2].log.at(2).term, 3u);
             EXPECT_TRUE(c.truncated);
         }
+        EXPECT_TRUE(earlier.empty());
     }
+}
+
+TEST(Replication, MinorityDivergence) {
+    SCOPED_TRACE("seed 509");
+    Cluster c(5, 509);
+    auto first = campaign(c, 0, 1, 2, 4);
+    exchange(c, 0, 1, first);
+    exchange(c, 0, 1, c.proposeOne(0, "minority"));
+    auto second = campaign(c, 4, 2, 3);
+    for (int peer : {2, 3}) exchange(c, 4, peer, second);
+    auto command = c.proposeOne(4, "majority");
+    for (int peer : {2, 3}) exchange(c, 4, peer, command);
+    EXPECT_EQ(c.applied[4].back().command, "majority");
+}
+
+TEST(Replication, UnverifiedSuffix) {
+    SCOPED_TRACE("seed 510");
+    Cluster c(5, 510);
+    auto first = campaign(c, 0, 1, 2, 4);
+    for (int peer : {1, 2, 3, 4}) exchange(c, 0, peer, first);
+    c.proposeOne(0, "stranded");
+    auto second = campaign(c, 4, 2, 3);
+    for (int peer : {2, 3}) exchange(c, 4, peer, second);
+    // A new leader may start a retry at the beginning of the common prefix.
+    // Only index 1 is proved. Index 2 on S1 is a different, abandoned write.
+    Message retry{Kind::AppendEntries, 2};
+    retry.entry = c.saved[4].log[1];
+    retry.leaderCommit = 2;
+    c.step(0, 4, retry);
+    ASSERT_EQ(c.applied[0].size(), 1u);
+}
+
+TEST(Replication, RestartRebuildsFromZero) {
+    Cluster c(3, 504);
+    c.run(100);
+    int leader = c.soleLeader();
+    ASSERT_GE(leader, 0);
+    c.propose(leader, "replay");
+    c.run(50);
+    int follower = (leader + 1) % 3;
+    auto expected = c.applied[follower];
+    ASSERT_EQ(expected.size(), 2u);
+    c.crash(follower);
+    c.restart(follower);
+    EXPECT_TRUE(c.applied[follower].empty());
+    c.run(10);
+    EXPECT_EQ(c.applied[follower], expected);
 }
 
 TEST(Replication, MinorityCannotCommit) {

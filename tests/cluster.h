@@ -51,7 +51,7 @@ public:
             int timeout = timers.range(15, 30);
             log("timeout", id, timeout);
             return timeout;
-        }, saved[id], applied[id].size());
+        }, saved[id]);
         check(id, nodes[id].get());
         net.restart(id);
     }
@@ -92,6 +92,11 @@ public:
     // Directed schedules deliver only explicitly selected messages.
     Outbox step(int id, int from, const Message& msg) {
         auto out = nodes[id]->receive(from, msg);
+        check(id, nodes[id].get());
+        return out;
+    }
+    Outbox proposeOne(int id, const std::string& command) {
+        auto out = nodes[id]->propose(command);
         check(id, nodes[id].get());
         return out;
     }
