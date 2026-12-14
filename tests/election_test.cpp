@@ -49,10 +49,12 @@ public:
         net.restart(id);
     }
 
+    bool isLeader(int id) const { return nodes[id] && nodes[id]->role() == Role::Leader; }
+
     int soleLeader() const {
         int leader = -1;
         for (int i = 0; i < size; ++i) {
-            if (nodes[i] && nodes[i]->role() == Role::Leader) {
+            if (isLeader(i)) {
                 if (leader != -1) return -1;
                 leader = i;
             }
@@ -142,6 +144,22 @@ TEST(Election, IsolatedLeaderStepsDownAndMajorityElects) {
     ASSERT_GE(leader, 0);
     EXPECT_NE(leader, old);
     EXPECT_GT(c.term(leader), c.term(old));
+}
+
+TEST(Election, SendingHeartbeatsAloneDoesNotMaintainLeadership) {
+    Cluster c(3, 8);
+    c.run(150);
+    int leader = c.soleLeader();
+    ASSERT_GE(leader, 0);
+    for (int i = 0; i < 3; ++i)
+        if (i != leader) c.net.partition(i, leader);
+    // The leader's deadline is at most 30 ticks. Followers heard its last
+    // heartbeat less than 30 ticks ago, but might already be campaigning.
+    c.run(30);
+    EXPECT_FALSE(c.isLeader(leader));
+    c.net.heal();
+    c.run(150);
+    EXPECT_GE(c.soleLeader(), 0);
 }
 
 TEST(Election, SeededSafety) {

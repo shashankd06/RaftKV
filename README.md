@@ -3,9 +3,10 @@
 RaftKV is a C++17 project for learning how to build a replicated, sharded
 in-memory key-value store. Start with [the design](docs/DESIGN.md).
 
-**Phase 0** includes the repository layout, build, smoke test and CI workflow.
-There is no node executable yet. The smoke test checks the C++ language mode
-and exercises GoogleTest discovery through CTest. It makes no consensus claims.
+**Phase 1** implements elections in simulation. There is no server executable,
+replicated log, disk persistence, KV state machine or client protocol yet.
+Restart tests preserve term and vote in simulator memory. They cannot
+detect torn writes or violations of fsync ordering.
 
 ## Build and test
 
@@ -16,6 +17,34 @@ CMake verifies the archive's SHA-256 digest.
 ```sh
 cmake -B build && cmake --build build && ctest --test-dir build
 ```
+
+To see the seed count, run the property test directly.
+
+```sh
+./build/raftkv_tests --gtest_filter=Election.SeededSafety
+```
+
+## Reading the election code
+
+1. [Transport](transport/transport.h) defines message delivery. The
+   [simulator](transport/sim_transport.h) schedules copies independently.
+   A directed partition blocks packets at send and delivery. Packets already
+   sent may outlive a sender crash.
+2. [Node](raft/node.h) accepts logical ticks and messages. Its
+   [implementation](raft/node.cpp) returns an outbox. A timeout starts
+   PreVote. A majority of probes starts a real election. A majority of votes
+   elects the leader, which sends empty AppendEntries and checks for replies.
+3. [The cluster harness](tests/election_test.cpp) injects election timeouts
+   of 15–30 ticks and delivers packets after ticking all live nodes. Leaders
+   send heartbeats every 3 ticks. The test records each term's first winner
+   and compares every later leadership observation against it.
+
+The property test runs seeds 0–999. Each starts healthy, alternates random
+partitions with healing under loss, delay and duplication, then restores a
+reliable network and checks for a sole leader. A failure reports its seed
+through GoogleTest's scoped trace. Replay on the same toolchain because
+standard library random distributions may differ across implementations.
+Finite schedules cannot prove correctness for every execution.
 
 ## Planned limits
 
