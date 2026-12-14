@@ -40,7 +40,7 @@ with tempfile.TemporaryDirectory() as directory:
         mutant = work / "node.cpp"
         mutant.write_text(source.replace(old, new))
         binary = work / "test"
-        subprocess.run(compiler + [mutant, obj, "-Lbuild/lib", "-lgtest_main",
+        subprocess.run(compiler + [mutant, obj, "-Lbuild", "-lraftkv_core", "-Lbuild/lib", "-lgtest_main",
                                    "-lgtest", "-pthread", "-o", binary], check=True)
         args = ["--gtest_filter=" + test, "--gtest_brief=1"]
         result = subprocess.run([binary, *args], capture_output=True, text=True)

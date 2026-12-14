@@ -1,5 +1,5 @@
 #pragma once
-#include "raft/node.h"
+#include "storage/replica.h"
 #include <algorithm>
 #include <gtest/gtest.h>
 #include <map>
@@ -14,7 +14,7 @@ public:
     using Log = std::vector<Entry>;
     explicit Invariants(int size) : saved(size), applied(size), leading(size) {}
 
-    void check(int id, Node* node) {
+    void check(int id, Replica* node) {
         ++events;
         if (!node) {
             leading[id] = false;
@@ -23,6 +23,11 @@ public:
         }
         const auto& state = node->state();
         const auto& log = state.log;
+        if (state.term < saved[id].term) fail("term rollback", id);
+        if (state.votedFor >= 0) {
+            auto prior = votes.emplace(std::make_pair(id, state.term), state.votedFor).first;
+            if (prior->second != state.votedFor) fail("double vote", id);
+        }
         const auto& before = saved[id];
         bool leader = node->role() == Role::Leader;
         bool elected = leader && !leading[id];
@@ -98,6 +103,14 @@ public:
         if (verifyQuorum && commit >= certified.size()) fail("commit without current-term quorum", id);
         if (verifyQuorum && !ready.empty() && !std::equal(history.begin(), history.end(), certified.begin() + 1))
             fail("applied outside committed prefix", id);
+        // Every certified prefix must retain a physical majority, including
+        // while crashed replicas are represented by their last durable image.
+        if (changed && certified.size() > 1) {
+            std::size_t copies = 0;
+            for (const auto& replica : saved)
+                if (prefix(certified, replica.log)) ++copies;
+            if (copies <= saved.size() / 2) fail("lost committed prefix", id);
+        }
         if (changed || elected) {
             for (const auto& [term, initial] : electedLogs)
                 for (std::size_t i = 1; i < certified.size() && certifiedIn[i] < term; ++i)
@@ -123,6 +136,7 @@ private:
     std::vector<bool> leading;
     std::map<Counter, Log> electedLogs;
     static constexpr bool verifyQuorum = true;
+    std::map<std::pair<int, Counter>, int> votes;
     Log observed;
     Log certified{{0, ""}};
     std::vector<Counter> certifiedIn{0};

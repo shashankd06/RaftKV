@@ -97,6 +97,8 @@ TEST(Election, SeededSafety) {
     int restarts = 0, conflicts = 0;
     std::vector<int> commits;
     Counter checks = 0;
+    int cuts[4]{};
+    Counter images[6]{};
     const char* selected = std::getenv("RAFTKV_SEED");
     unsigned first = selected ? std::stoul(selected) : 0;
     ASSERT_LT(first, 1000u);
@@ -122,6 +124,12 @@ TEST(Election, SeededSafety) {
             c.proposeToLeaders();
             c.net.heal();
             c.run(50);
+            for (int point = 0; point < 4; ++point) {
+                c.arm(static_cast<Boundary>(point));
+                c.proposeToLeaders();
+                c.run(100);
+                ASSERT_FALSE(c.armed);
+            }
             for (int round = 0; round < 6; ++round) {
                 c.net.heal();
                 int drop = faults.range(5, 35);
@@ -137,6 +145,7 @@ TEST(Election, SeededSafety) {
                 int before = faults.range(1, 25);
                 int downtime = faults.range(5, 25);
                 c.proposeToLeaders();
+                c.arm(static_cast<Boundary>(faults.range(0, 3)));
                 c.run(before);
                 c.crash(victim);
                 c.proposeToLeaders();
@@ -160,6 +169,8 @@ TEST(Election, SeededSafety) {
                 ASSERT_FALSE(history.empty());
                 ASSERT_EQ(history.back().command, "final");
             }
+            for (int i = 0; i < 4; ++i) cuts[i] += c.powerCuts[i];
+            for (int i = 0; i < 6; ++i) images[i] += c.images[i];
             commits.push_back(c.applied.front().size());
             conflicts += c.truncated;
             checks += c.events;
@@ -178,6 +189,14 @@ TEST(Election, SeededSafety) {
         trace.close();
         ASSERT_TRUE(trace.good());
     }
+    std::cout << "Crash images before/after write, fsync, directory fsync:";
+    for (auto count : images) {
+        EXPECT_GT(count, 0u);
+        std::cout << ' ' << count;
+    }
+    std::cout << '\n';
+    std::cout << "Power cuts before/after write, before/after fsync: "
+              << cuts[0] << '/' << cuts[1] << '/' << cuts[2] << '/' << cuts[3] << '\n';
     std::sort(commits.begin(), commits.end());
     double middle = (commits[(completed - 1) / 2] + commits[completed / 2]) / 2.0;
     std::cout << "Committed entries per seed (min/median/max): "

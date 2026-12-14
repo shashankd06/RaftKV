@@ -1,5 +1,6 @@
 #pragma once
 #include "tests/invariants.h"
+#include "tests/fault_file.h"
 #include "transport/sim_transport.h"
 #include <memory>
 #include <ostream>
@@ -9,14 +10,16 @@ namespace raftkv {
 class Cluster : public Invariants {
 public:
     Cluster(int size, unsigned seed, std::ostream* trace = nullptr)
-        : Invariants(size), net(seed), size(size), timers(seed + 1), nodes(size), trace(trace) {
+        : Invariants(size), net(seed), size(size), timers(seed + 1),
+          cuts(seed + 3), files(size), nodes(size), trace(trace) {
         log("seed", seed, size);
         net.afterEvent = [this] { checkNetwork(); };
         for (int i = 0; i < size; ++i) {
+            files[i].visit = [this, i](Boundary b) { boundary(i, b); };
             restart(i);
             net.onReceive(i, [this, i](int from, const Message& msg) {
                 packet("receive", from, i, msg);
-                process(i, nodes[i]->receive(from, msg));
+                execute(i, [&] { nodes[i]->receive(from, msg); });
             });
         }
     }
@@ -25,7 +28,7 @@ public:
         for (int tick = 0; tick < ticks; ++tick) {
             ++elapsed;
             for (int i = 0; i < size; ++i)
-                if (nodes[i]) process(i, nodes[i]->tick());
+                if (nodes[i]) execute(i, [&] { nodes[i]->tick(); });
             net.tick();
         }
     }
@@ -38,23 +41,37 @@ public:
         }
     }
 
-    void crash(int id) {
+    void crash(int id, std::size_t retain = 0) {
         log("crash", id);
-        net.crash(id);
         nodes[id].reset();
+        net.crash(id);
+        files[id].crash(retain);
         check(id, nullptr);
     }
 
     void restart(int id) {
         log("start", id, saved[id].term, saved[id].votedFor);
-        nodes[id] = std::make_unique<Node>(id, size, [this, id] {
+        recovering = true;
+        nodes[id] = std::make_unique<Replica>(id, size, [this, id] {
             int timeout = timers.range(15, 30);
             log("timeout", id, timeout);
             return timeout;
-        }, saved[id]);
+        }, files[id], [this](const Outbox& out) { published = out; });
         check(id, nodes[id].get());
         net.restart(id);
+        recovering = false;
     }
+
+    // Interrupt the next persist at a specified boundary, whichever node
+    // reaches it first. Disarm before reboot so recovery can finish.
+    void arm(Boundary target) {
+        armed = true;
+        selected = target;
+    }
+
+    bool armed = false;
+    int powerCuts[4]{};
+    Counter images[6]{};
 
     bool isLeader(int id) const { return nodes[id] && nodes[id]->role() == Role::Leader; }
 
@@ -81,7 +98,7 @@ public:
     SimTransport<Message> net;
     void propose(int id, const std::string& command) {
         log("propose", id, command);
-        process(id, nodes[id]->propose(command));
+        execute(id, [&] { nodes[id]->propose(command); });
     }
 
     void proposeToLeaders() {
@@ -91,23 +108,46 @@ public:
 
     // Directed schedules deliver only explicitly selected messages.
     Outbox step(int id, int from, const Message& msg) {
-        auto out = nodes[id]->receive(from, msg);
+        nodes[id]->receive(from, msg);
         check(id, nodes[id].get());
-        return out;
+        return published;
     }
     Outbox proposeOne(int id, const std::string& command) {
-        auto out = nodes[id]->propose(command);
+        nodes[id]->propose(command);
         check(id, nodes[id].get());
-        return out;
+        return published;
     }
     Outbox tickOne(int id) {
-        auto out = nodes[id]->tick();
+        nodes[id]->tick();
         check(id, nodes[id].get());
-        return out;
+        return published;
     }
 
 
 private:
+    void boundary(int id, Boundary point) {
+        // Fork the disk image at EVERY boundary, even during recovery. Drop
+        // outstanding bytes here. Live crashes below also test arbitrary tears.
+        auto& file = files[id];
+        FaultFile image;
+        image.linked = file.linked;
+        image.stable = file.stable;
+        image.crash();
+        Wal restart(image);
+        ++images[static_cast<int>(point)];
+        if (recovering) return;
+        const auto& expected = point == Boundary::AfterSync ? nodes[id]->state() : saved[id];
+        const auto& actual = restart.recovered();
+        if (actual.term != expected.term || actual.votedFor != expected.votedFor ||
+            actual.log != expected.log)
+            throw std::logic_error("wrong recovery image at WAL boundary");
+        if (armed && point == selected) {
+            armed = false;
+            ++powerCuts[static_cast<int>(point)];
+            throw PowerLoss();
+        }
+    }
+
     // Network-only events leave logs intact. Check that no replica has
     // progressed outside the monitored transition path.
     void checkNetwork() {
@@ -125,19 +165,35 @@ private:
             msg.entry ? msg.entry->command : "-");
     }
 
-    void process(int id, const Outbox& out) {
+    template<class Action>
+    void execute(int id, Action action) {
+        try {
+            action();
+        } catch (const PowerLoss&) {
+            auto& file = files[id];
+            int unsynced = int(file.bytes.size() - file.stable.size());
+            int retain = cuts.range(0, unsynced);
+            log("power-loss", id, int(selected), retain, unsynced);
+            crash(id, retain);
+            restart(id);
+            return;
+        }
         check(id, nodes[id].get());
         log("state", id, int(nodes[id]->role()), term(id), saved[id].votedFor,
             saved[id].log.size() - 1, applied[id].size());
-        for (const auto& send : out) {
+        for (const auto& send : published) {
             packet("send", id, send.to, send.message);
             net.send(id, send.to, send.message);
         }
     }
 
     int size;
-    SplitMix64 timers;
-    std::vector<std::unique_ptr<Node>> nodes;
+    SplitMix64 timers, cuts;
+    std::vector<FaultFile> files;
+    std::vector<std::unique_ptr<Replica>> nodes;
+    Outbox published;
+    bool recovering = false;
+    Boundary selected = Boundary::BeforeWrite;
 
     std::ostream* trace;
     int elapsed = 0, serial = 0;
