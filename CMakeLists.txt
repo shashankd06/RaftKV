@@ -29,6 +29,8 @@ add_executable(raftkv_tests
     tests/ordering_test.cpp
     tests/kv_test.cpp
     tests/read_test.cpp
+    tests/checker_test.cpp
+    tools/linearizable.cpp
 )
 target_link_libraries(raftkv_tests PRIVATE raftkv_core GTest::gtest_main)
 gtest_discover_tests(raftkv_tests)
