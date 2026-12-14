@@ -125,6 +125,34 @@ Consensus Algorithm*, Figure 3 and Sections 5.2 through 5.4.
    prefix in index order. Restore the snapshot boundary before replay so
    entries already reflected in the snapshot are never applied again.
 
+## Why replica counting needs a current-term entry
+
+The [Figure 8 test](../tests/replication_test.cpp) uses five voters, numbered
+S1 through S5 here. See [Raft section 5.4.2](https://raft.github.io/raft.pdf).
+The entries in this test are actual election no-ops, distinguished by term.
+
+1. All nodes share index 1. S1 leads term 2 and replicates index 2 only to
+   S2. Two copies cannot commit it.
+2. S5 wins term 3 with S3 and S4. Its conflicting index 2 stays local.
+3. S1 wins term 4 with S2 and S3. S2 also gets S1's new term-4 no-op at
+   index 3. S3 receives only index 2. S1 now knows of three copies of the
+   term-2 entry and only two of its term-4 entry.
+4. If S1 fails here, S5 can win term 5 with S3 and S4. S3 votes for S5
+   because its last term 3 beats S3's last term 2. S5 overwrites S3's index 2.
+   Returning success for that index in step 3 would have been unsafe.
+5. In the other branch S3 first acknowledges index 3 in term 4. That
+   current-term majority commits both indexes. Any new election needs a
+   voter from that majority. S5's term-3 tail is now too old to win.
+
+The harness restarts the processes between directed campaigns to discard
+recent leader contact. It preserves logs, votes and applied entries and
+selectively delivers real outbox messages. In the randomized test it checks
+each node transition before sending its output. The network hook checks
+that network-only events never advance log lengths or commit indexes.
+Unchanged pairs retain their previous checks. The checker counts physical
+copies independently of leader acknowledgements and saves every elected
+leader's log to test completeness even after a later step-down.
+
 ## Request and recovery paths
 
 **Routing.** Every node uses the same static map of 16,384 slots. Compute
