@@ -3,11 +3,11 @@
 RaftKV is a C++17 project for learning how to build a replicated, sharded
 in-memory key-value store. Start with [the design](docs/DESIGN.md).
 
-**Phase 3** implements simulated Raft replication and crash recovery with a
-CRC32 write-ahead log. The same storage adapter supports a POSIX file or
-an injected fault model. The WAL grows without compaction and recovery
-currently reads the entire file. There is no server, snapshot, client
-protocol or KV engine yet. Applied commands are an ordered test history.
+**Phase 4** adds a replicated KV machine, client sessions, ReadIndex
+and a per-key linearizability checker. A simulated cluster can use real
+POSIX WAL files or the injected fault model. WAL size and recovery memory
+remain unbounded. There is no TCP server, RESP parser or snapshot yet.
+Commands are passed as binary-safe argument vectors in process.
 
 A kill -9 test covers process crashes only. The OS can retain dirty pages.
 Only the fault-injecting file layer models power loss in these tests.
@@ -27,6 +27,23 @@ To see the seed count, run the property test directly.
 ```sh
 ./build/raftkv_tests --gtest_filter=Election.SeededSafety
 ```
+
+## Client histories
+
+```sh
+./build/raftkv_tests --gtest_filter=History.SeededClients
+```
+
+Each seed uses independent POSIX WALs under a fresh working-directory
+subdirectory, closes and reopens a replica after a simulated crash, and
+checks a concurrent single-key workload. This test needs writable disk
+space and can be slow on filesystems with expensive fsync. The reported
+checker time sums only history validation calls. It is not server latency.
+
+Read [machine.cpp](kv/machine.cpp), [service.cpp](kv/service.cpp),
+[the checker](tools/linearizable.cpp), then [the workload](tests/history_test.cpp).
+See [the client contract](docs/DESIGN.md#phase-4-client-verification)
+for assumptions, the limits of the checker and retry accounting.
 
 ## Reading the consensus code
 
@@ -85,7 +102,9 @@ Each trace line begins with a logical tick and event. State fields are
 node, role, term, vote, last index and applied index. Packet fields are endpoints,
 message kind, term, token, grant flag, index, log term, leader commit,
 entry term and command. Enum values follow declaration
-order in node.h. Only the randomized test uses these environment variables.
+order in node.h. Run the same loop with `History.SeededClients` and different filenames
+to compare client histories. Both trace files can contain raw binary
+command bytes. CI compares each digest between GCC and Clang/libc++.
 Leave them unset for a full suite. Finite schedules cannot prove correctness
 for every execution.
 
@@ -108,6 +127,8 @@ must pass. Python 3 and the default static GoogleTest build are required.
 python3 tools/check_mutations.py
 python3 tools/check_divergence.py
 python3 tools/check_storage_mutations.py
+python3 tools/check_storage_mutations.py --chaos
+python3 tools/check_kv_mutations.py
 ```
 
 ### Sanitizers

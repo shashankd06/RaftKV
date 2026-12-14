@@ -294,6 +294,57 @@ fsync a temporary snapshot, atomically rename it and fsync its directory
 before reclaiming covered log records. InstallSnapshot transfers this same
 state to a follower that has fallen behind the retained log.
 
+## Phase 4 client verification
+
+**Encoding and apply.** Commands start with version byte 1 and use a
+four-byte unsigned big-endian size before each argument. The empty byte
+string belongs only to a Raft no-op. The decoder checks length and
+arity before reading arguments. The internal reply tags are + for
+status, : for integer, $ for present bytes, _ for absence and - for an
+error. These are in-process results. RESP framing comes in Phase 6.
+A single ordered apply transition updates the key and session together.
+INCR parses signed decimal int64 with full consumption and checks overflow
+before addition. Both error results are cacheable. Reboot rebuilds values
+and sessions from confirmed log entries. A ticket binds a write reply to
+an index and term. The service drops outstanding tickets on crash.
+
+**ReadIndex.** Reject a follower with a leader hint when known. Until
+the leader has committed in its term, return -TRYAGAIN. Capture the
+commit index and issue an empty AppendEntries probe with an exclusive
+round ID, even for requests sharing one logical tick. It references the
+sentinel and advertises no commit advance. Distinct successful responses
+in this term count only for their own round. Once a majority including
+the leader confirms, serve only after local apply reaches the captured
+index. Clear rounds on leadership loss or cancellation. A lost probe
+may cause a timeout. Clients can retry. No read is appended. Leader
+leases would require bounded clock drift and a safe lease duration
+relative to election timeouts. This protocol assumes neither.
+
+**History model.** Each key starts absent. Clients use valid GET, SET,
+DEL and INCR operations and obey the single-outstanding rule. A history
+records invocation and observed completion in a single ordered sequence
+of client events. Missing replies have no completion time. Search
+partitions operations by key and tries unused operations invoked no later
+than the earliest remaining response. Each trial runs an independent
+sequential model and checks any observed reply. The search caches visited
+states. Unknown operations may take effect at any later point or be
+omitted. Wrapped retries are one logical effect bounded by the first
+invocation and earliest known response. Plain retries remain separate.
+The checker assumes correct session use. Invalid wrappers, stale IDs and
+reused IDs are covered by service and machine tests. It does not verify
+cross-key transactions. Worst-case search is exponential.
+
+**Measurements.** Operations count invocation attempts including retries.
+UNKNOWN counts attempts without an observed result. A dedup hit counts
+only a retry whose observed response came from the cached-result branch.
+ReadIndex counts completed GETs. Leader changes count changes of leader
+identity after initial election. Every client seed loses a wrapped reply,
+retries after leader failure, and runs overlapping requests during network
+faults. Each recovery uses a real WAL. The separate fault-file suite
+models power loss. Every vote publication is checked against a crash image
+at the exact callback boundary in that simulation, before returning to
+the network driver.
+
 ## Simplifications and verification
 
 - Static groups of three or five voters, one process per replica. Two
