@@ -41,7 +41,11 @@ TEST(Read, NeedsCurrentTerm) {
     Fixture f(711);
     f.elect();
     auto ticket = f.api.start({"GET","a"});
-    EXPECT_EQ(f.api.poll(ticket).value().reply, "-TRYAGAIN");
+    // Even an otherwise valid heartbeat quorum cannot replace the no-op.
+    if (ticket->round) f.node.receive(1, f.response());
+    auto response = f.api.poll(ticket);
+    ASSERT_TRUE(response);
+    EXPECT_EQ(response->reply, "-TRYAGAIN");
     EXPECT_EQ(f.node.state().log.size(), 2u);
 }
 
