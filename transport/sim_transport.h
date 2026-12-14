@@ -2,7 +2,7 @@
 #include "transport/transport.h"
 #include <cstdint>
 #include <map>
-#include <random>
+#include "transport/splitmix64.h"
 #include <set>
 #include <stdexcept>
 #include <utility>
@@ -45,8 +45,7 @@ public:
             return;
         int copies = chance(faults.duplicatePercent) ? 2 : 1;
         for (int i = 0; i < copies; ++i) {
-            int delay = std::uniform_int_distribution<int>(
-                faults.minDelay, faults.maxDelay)(random);
+            int delay = random.range(faults.minDelay, faults.maxDelay);
             pending[now + delay].push_back({from, to, message});
         }
     }
@@ -68,10 +67,10 @@ private:
         return running(to) && !blocked.count({from, to});
     }
     bool chance(int percent) {
-        return std::uniform_int_distribution<int>(0, 99)(random) < percent;
+        return random.range(0, 99) < percent;
     }
 
-    std::mt19937 random;
+    SplitMix64 random;
     Faults faults;
     std::uint64_t now = 0;
     std::map<std::uint64_t, std::vector<Packet>> pending;

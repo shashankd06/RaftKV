@@ -4,7 +4,9 @@
 #include <iostream>
 #include <map>
 #include <memory>
-#include <random>
+#include <algorithm>
+#include <cstdlib>
+#include <fstream>
 #include <vector>
 
 namespace raftkv {
@@ -44,7 +46,7 @@ public:
 
     void restart(int id) {
         nodes[id] = std::make_unique<Node>(id, size, [this] {
-            return std::uniform_int_distribution<int>(15, 30)(timers);
+            return timers.range(15, 30);
         }, saved[id]);
         net.restart(id);
     }
@@ -80,7 +82,7 @@ private:
     }
 
     int size;
-    std::mt19937 timers;
+    SplitMix64 timers;
     std::vector<std::unique_ptr<Node>> nodes;
     std::vector<HardState> saved;
 };
@@ -171,15 +173,15 @@ TEST(Election, SeededSafety) {
         SCOPED_TRACE(seed);
         int size = seed % 2 ? 5 : 3;
         Cluster c(size, seed);
-        std::mt19937 faults(seed + 2);
+        SplitMix64 faults(seed + 2);
         c.run(100);
         ASSERT_GE(c.soleLeader(), 0);
         for (int round = 0; round < 6; ++round) {
             c.net.heal();
-            int drop = std::uniform_int_distribution<int>(5, 35)(faults);
+            int drop = faults.range(5, 35);
             c.net.configure({drop, 20, 1, 6});
             // A nonempty proper subset creates two disconnected components.
-            int mask = std::uniform_int_distribution<int>(1, (1 << size) - 2)(faults);
+            int mask = faults.range(1, (1 << size) - 2);
             for (int a = 0; a < size; ++a)
                 for (int b = 0; b < size; ++b)
                     if (((mask >> a) & 1) != ((mask >> b) & 1))

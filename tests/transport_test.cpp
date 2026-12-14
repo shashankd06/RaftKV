@@ -34,3 +34,11 @@ TEST(Simulation, FaultsAndLifecycle) {
     net.tick();
     EXPECT_EQ(received, (std::vector<int>{20, 10, 10, 60}));
 }
+
+TEST(Simulation, PortableRandomSequence) {
+    SplitMix64 rng(0);
+    EXPECT_EQ(rng.next(), 0xe220a8397b1dcdafULL);
+    EXPECT_EQ(rng.next(), 0x6e789e6aa1b965f4ULL);
+    EXPECT_EQ(rng.range(5, 5), 5);
+    EXPECT_THROW(rng.range(3, 2), std::invalid_argument);
+}

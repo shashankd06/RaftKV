@@ -3,6 +3,22 @@
 
 namespace raftkv {
 
+TEST(Node, RecentHeartbeatBlocksPreVoteUntilTimeout) {
+    Node follower(0, 3, [] { return 12; });
+    follower.receive(1, {Kind::AppendEntries, 4});
+    for (int i = 0; i < 11; ++i) follower.tick();
+    const Message probe{Kind::PreVote, 4, 1};
+    EXPECT_FALSE(follower.receive(2, probe).at(0).message.granted);
+    follower.receive(1, {Kind::AppendEntries, 4});
+    for (int i = 0; i < 11; ++i) follower.tick();
+    EXPECT_EQ(follower.role(), Role::Follower);
+    EXPECT_FALSE(follower.receive(2, probe).at(0).message.granted);
+    follower.tick();
+    EXPECT_TRUE(follower.receive(2, probe).at(0).message.granted);
+    EXPECT_EQ(follower.state().term, 4u);
+    EXPECT_EQ(follower.state().votedFor, -1);
+}
+
 TEST(Node, VoteSurvivesSimulatedRestartAndHeartbeat) {
     Node first(0, 3, [] { return 12; });
     ASSERT_TRUE(first.receive(1, {Kind::RequestVote, 4}).at(0).message.granted);
