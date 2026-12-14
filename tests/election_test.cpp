@@ -1,9 +1,6 @@
-#include "raft/node.h"
-#include "transport/sim_transport.h"
+#include "tests/cluster.h"
 #include <gtest/gtest.h>
 #include <iostream>
-#include <map>
-#include <memory>
 #include <algorithm>
 #include <cstdlib>
 #include <fstream>
@@ -11,106 +8,6 @@
 
 namespace raftkv {
 namespace {
-
-class Cluster {
-public:
-    Cluster(int size, unsigned seed, std::ostream* trace = nullptr)
-        : net(seed), size(size), timers(seed + 1), nodes(size), saved(size), trace(trace) {
-        log("seed", seed, size);
-        for (int i = 0; i < size; ++i) {
-            restart(i);
-            net.onReceive(i, [this, i](int from, const Message& msg) {
-                packet("receive", from, i, msg);
-                process(i, nodes[i]->receive(from, msg));
-            });
-        }
-    }
-
-    void run(int ticks) {
-        for (int tick = 0; tick < ticks; ++tick) {
-            ++elapsed;
-            for (int i = 0; i < size; ++i)
-                if (nodes[i]) process(i, nodes[i]->tick());
-            net.tick();
-        }
-    }
-
-    void isolate(int id) {
-        for (int i = 0; i < size; ++i) {
-            net.partition(id, i);
-            net.partition(i, id);
-        }
-    }
-
-    void crash(int id) {
-        log("crash", id);
-        net.crash(id);
-        nodes[id].reset();
-    }
-
-    void restart(int id) {
-        log("start", id, saved[id].term, saved[id].votedFor);
-        nodes[id] = std::make_unique<Node>(id, size, [this, id] {
-            int timeout = timers.range(15, 30);
-            log("timeout", id, timeout);
-            return timeout;
-        }, saved[id]);
-        net.restart(id);
-    }
-
-    bool isLeader(int id) const { return nodes[id] && nodes[id]->role() == Role::Leader; }
-
-    int soleLeader() const {
-        int leader = -1;
-        for (int i = 0; i < size; ++i) {
-            if (isLeader(i)) {
-                if (leader != -1) return -1;
-                leader = i;
-            }
-        }
-        return leader;
-    }
-
-    template<class... Values>
-    void log(const char* event, Values... values) {
-        if (!trace) return;
-        *trace << elapsed << ' ' << event;
-        ((*trace << ' ' << values), ...);
-        *trace << '\n';
-    }
-
-    Counter term(int id) const { return saved.at(id).term; }
-    SimTransport<Message> net;
-    std::map<Counter, int> winners;
-
-private:
-    void packet(const char* event, int from, int to, const Message& msg) {
-        log(event, from, to, int(msg.kind), msg.term, msg.token, msg.granted);
-    }
-
-    void process(int id, const Outbox& out) {
-        // Model atomic stable memory until Phase 3 adds real disk failures.
-        saved[id] = nodes[id]->state();
-        log("state", id, int(nodes[id]->role()), term(id), saved[id].votedFor);
-        // Observe every event, even if a later packet deposes this leader
-        // in the same tick. Keep earlier winners across crashes and partitions.
-        if (nodes[id]->role() == Role::Leader) {
-            auto winner = winners.emplace(term(id), id).first;
-            ASSERT_EQ(winner->second, id) << "term " << term(id) << " tick " << elapsed;
-        }
-        for (const auto& send : out) {
-            packet("send", id, send.to, send.message);
-            net.send(id, send.to, send.message);
-        }
-    }
-
-    int size;
-    SplitMix64 timers;
-    std::vector<std::unique_ptr<Node>> nodes;
-    std::vector<HardState> saved;
-    std::ostream* trace;
-    int elapsed = 0;
-};
 
 TEST(Election, StableLeaderInThreeAndFive) {
     for (int size : {3, 5}) {
@@ -197,7 +94,9 @@ TEST(Election, SeededSafety) {
     int five = 0;
     std::size_t termsWithLeader = 0;
     std::vector<int> elections;
-    int restarts = 0;
+    int restarts = 0, conflicts = 0;
+    std::vector<int> commits;
+    Counter checks = 0;
     const char* selected = std::getenv("RAFTKV_SEED");
     unsigned first = selected ? std::stoul(selected) : 0;
     ASSERT_LT(first, 1000u);
@@ -209,50 +108,82 @@ TEST(Election, SeededSafety) {
     }
     for (unsigned seed = first; seed < (selected ? first + 1 : 1000); ++seed) {
         SCOPED_TRACE(seed);
-        int size = seed % 2 ? 5 : 3;
-        Cluster c(size, seed, trace.is_open() ? &trace : nullptr);
-        SplitMix64 faults(seed + 2);
-        c.run(100);
-        ASSERT_GE(c.soleLeader(), 0);
-        for (int round = 0; round < 6; ++round) {
+        try {
+            int size = seed % 2 ? 5 : 3;
+            Cluster c(size, seed, trace.is_open() ? &trace : nullptr);
+            SplitMix64 faults(seed + 2);
+            c.run(100);
+            ASSERT_GE(c.soleLeader(), 0);
+            // Force a real divergent suffix before the randomized schedule.
+            int isolated = c.soleLeader();
+            c.isolate(isolated);
+            c.propose(isolated, "stranded");
+            c.run(100);
+            c.proposeToLeaders();
             c.net.heal();
-            int drop = faults.range(5, 35);
-            c.net.configure({drop, 20, 1, 6});
-            // A nonempty proper subset creates two disconnected components.
-            int mask = faults.range(1, (1 << size) - 2);
-            c.log("partition", mask, drop);
-            for (int a = 0; a < size; ++a)
-                for (int b = 0; b < size; ++b)
-                    if (((mask >> a) & 1) != ((mask >> b) & 1))
-                        c.net.partition(a, b);
-            int victim = faults.range(0, size - 1);
-            int before = faults.range(1, 25);
-            int downtime = faults.range(5, 25);
-            c.run(before);
-            c.crash(victim);
-            c.run(downtime);
-            c.restart(victim);
-            ++restarts;
-            c.run(50 - before - downtime);
-            c.log("heal");
-            c.net.heal();
-            c.run(30);
+            c.run(50);
+            for (int round = 0; round < 6; ++round) {
+                c.net.heal();
+                int drop = faults.range(5, 35);
+                c.net.configure({drop, 20, 1, 6});
+                // A nonempty proper subset creates two disconnected components.
+                int mask = faults.range(1, (1 << size) - 2);
+                c.log("partition", mask, drop);
+                for (int a = 0; a < size; ++a)
+                    for (int b = 0; b < size; ++b)
+                        if (((mask >> a) & 1) != ((mask >> b) & 1))
+                            c.net.partition(a, b);
+                int victim = faults.range(0, size - 1);
+                int before = faults.range(1, 25);
+                int downtime = faults.range(5, 25);
+                c.proposeToLeaders();
+                c.run(before);
+                c.crash(victim);
+                c.proposeToLeaders();
+                c.run(downtime);
+                c.restart(victim);
+                ++restarts;
+                c.run(50 - before - downtime);
+                c.log("heal");
+                c.net.heal();
+                c.proposeToLeaders();
+                c.run(30);
+            }
+            c.log("reliable");
+            c.net.configure({});
+            c.run(150);
+            ASSERT_GE(c.soleLeader(), 0);
+            c.propose(c.soleLeader(), "final");
+            c.run(100);
+            for (const auto& history : c.applied) {
+                ASSERT_EQ(history, c.applied.front());
+                ASSERT_FALSE(history.empty());
+                ASSERT_EQ(history.back().command, "final");
+            }
+            commits.push_back(c.applied.front().size());
+            conflicts += c.truncated;
+            checks += c.events;
+            ASSERT_GE(c.soleLeader(), 0);
+            ASSERT_FALSE(HasFailure());
+            termsWithLeader += c.winners.size();
+            elections.push_back(c.winners.size());
+            if (size == 3) ++three;
+            else ++five;
+            ++completed;
+        } catch (const std::exception& error) {
+            FAIL() << error.what();
         }
-        c.log("reliable");
-        c.net.configure({});
-        c.run(200);
-        ASSERT_GE(c.soleLeader(), 0);
-        ASSERT_FALSE(HasFailure());
-        termsWithLeader += c.winners.size();
-        elections.push_back(c.winners.size());
-        if (size == 3) ++three;
-        else ++five;
-        ++completed;
     }
     if (trace.is_open()) {
         trace.close();
         ASSERT_TRUE(trace.good());
     }
+    std::sort(commits.begin(), commits.end());
+    double middle = (commits[(completed - 1) / 2] + commits[completed / 2]) / 2.0;
+    std::cout << "Committed entries per seed (min/median/max): "
+              << commits.front() << '/' << middle << '/' << commits.back() << '\n'
+              << "Seeds with conflicting truncation: " << conflicts << '\n'
+              << "Invariant checks: " << checks << '\n';
     std::sort(elections.begin(), elections.end());
     double median = (elections[(completed - 1) / 2] + elections[completed / 2]) / 2.0;
     std::cout << "Crash/restart pairs: " << restarts << '\n'
