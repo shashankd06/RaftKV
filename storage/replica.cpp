@@ -21,6 +21,24 @@ void Replica::finish(const Outbox& out) {
     blocked = false;
 }
 
+Counter Replica::beginRead() {
+    requireReady();
+    blocked = true;
+    Counter context;
+    finish(core.beginRead(context));
+    return context;
+}
+
+ReadStatus Replica::pollRead(Counter context, Counter applied) {
+    requireReady();
+    return core.pollRead(context, applied);
+}
+
+void Replica::cancelRead(Counter context) {
+    requireReady();
+    core.cancelRead(context);
+}
+
 void Replica::tick() {
     requireReady();
     blocked = true;

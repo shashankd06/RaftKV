@@ -27,6 +27,7 @@ void Node::follow(Counter term) {
         hard.term = term;
         hard.votedFor = -1;
     }
+    reads.clear();
     current = Role::Follower;
     heardLeader = false;
     resetTimer();
@@ -174,6 +175,7 @@ Outbox Node::append(int from, const Message& msg) {
         if (end > last()) hard.log.push_back(*msg.entry);
     }
     committed = std::max(committed, std::min(msg.leaderCommit, end));
+    reply.readId = msg.readId;
     reply.granted = true;
     reply.index = end;
     return {{from, reply}};
@@ -181,6 +183,11 @@ Outbox Node::append(int from, const Message& msg) {
 
 Outbox Node::acknowledge(int from, const Message& msg) {
     if (msg.token <= now) contact[from] = std::max(contact[from], msg.token);
+    if (msg.granted && msg.readId) {
+        auto round = reads.find(msg.readId);
+        if (round != reads.end()) round->second.replies.insert(from);
+        return {};
+    }
     if (!msg.granted) {
         // Ignore delayed failures for probes already superseded by success.
         if (msg.index == next[from] - 1 && msg.index > matched[from]) {
@@ -194,6 +201,31 @@ Outbox Node::acknowledge(int from, const Message& msg) {
         if (next[from] <= last()) return {{from, appendFor(from)}};
     }
     return {};
+}
+
+Outbox Node::beginRead(Counter& context) {
+    context = 0;
+    if (current != Role::Leader || hard.log[committed].term != hard.term) return {};
+    // The heartbeat proves leadership only. Use the common sentinel and
+    // advertise no additional commitment or follower replication progress.
+    context = ++nextRead;
+    reads.emplace(context, Round{committed, {id}});
+    Message probe{Kind::AppendEntries, hard.term, now};
+    probe.readId = context;
+    Outbox out;
+    for (int peer = 0; peer < size; ++peer)
+        if (peer != id) out.push_back({peer, probe});
+    return out;
+}
+
+ReadStatus Node::pollRead(Counter context, Counter applied) {
+    auto it = reads.find(context);
+    if (current != Role::Leader || it == reads.end()) return ReadStatus::Aborted;
+    const auto& round = it->second;
+    if (round.replies.size() <= std::size_t(size / 2)) return ReadStatus::Pending;
+    if (applied < round.index) return ReadStatus::Pending;
+    reads.erase(it);
+    return ReadStatus::Ready;
 }
 
 void Node::advanceCommit() {

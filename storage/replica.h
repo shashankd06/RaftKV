@@ -10,6 +10,9 @@ public:
     using Publish = std::function<void(const Outbox&)>;
     Replica(int id, int size, Node::Timeout timeout, File& file, Publish publish);
     void tick();
+    Counter beginRead();
+    ReadStatus pollRead(Counter context, Counter applied);
+    void cancelRead(Counter context);
     void receive(int from, const Message& message);
     void propose(const std::string& command);
     const HardState& state() const { return core.state(); }

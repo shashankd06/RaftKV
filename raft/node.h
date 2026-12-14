@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <functional>
 #include <set>
+#include <map>
 #include <optional>
 #include <string>
 #include <vector>
@@ -30,7 +31,7 @@ struct Message {
     Counter logTerm = 0;
     Counter leaderCommit = 0;
     std::optional<Entry> entry;
-
+    Counter readId = 0;
 };
 struct Send { int to; Message message; };
 using Outbox = std::vector<Send>;
@@ -39,6 +40,8 @@ struct HardState {
     int votedFor = -1;
     std::vector<Entry> log{{0, ""}}; // Index zero is a permanent common prefix.
 };
+
+enum class ReadStatus { Pending, Ready, Aborted };
 
 class Node {
 public:
@@ -50,6 +53,9 @@ public:
     Outbox receive(int from, Message msg);
     Role role() const { return current; }
     Outbox propose(std::string command);
+    Outbox beginRead(Counter& context);
+    ReadStatus pollRead(Counter context, Counter applied);
+    void cancelRead(Counter context) { reads.erase(context); }
     Counter commitIndex() const { return committed; }
     std::vector<Entry> takeCommitted();
     const HardState& state() const { return hard; }
@@ -77,6 +83,12 @@ private:
     bool heardLeader = false;
     std::set<int> votes;
     std::vector<Counter> contact;
+    struct Round {
+        Counter index;
+        std::set<int> replies;
+    };
+    Counter nextRead = 0;
+    std::map<Counter, Round> reads;
     Counter elected = 0;
     Counter committed = 0, delivered = 0;
     std::vector<Counter> next, matched;
