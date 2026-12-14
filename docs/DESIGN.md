@@ -1,7 +1,6 @@
 # RaftKV design
 
-Phase 0 review draft. This document describes the intended system. Only the
-build and test skeleton exists today.
+This document describes the intended system. See the README for implementation status.
 
 ## Goals
 
@@ -83,6 +82,22 @@ directory and listens on distinct ports. Clients follow redirects directly.
 - **tools/** will contain the launcher, fault harness, history checker and
   benchmark client. **tests/** holds GoogleTest cases and integration tests.
 
+## Election availability
+
+**PreVote (Phase 1).** On timeout, probe for a majority willing to vote in
+the next term before advancing the actual term. A probe never changes a
+receiver's term or vote. Leaders and followers with recent leader contact
+decline probes. Count distinct grants for the active attempt only. This
+keeps an isolated follower from accumulating terms and disrupting a healthy
+leader on rejoin. The real election still requires a separate majority.
+
+**CheckQuorum (Phase 1).** Give a new leader one election timeout to
+establish contact. Then require acknowledgements from a majority including
+itself within a rolling election timeout or step down. Track when the
+acknowledged heartbeat was sent so delayed duplicates cannot renew contact.
+This check limits how long a stranded leader stays in office. It cannot
+replace the fresh confirmation required by ReadIndex.
+
 ## Raft safety properties
 
 These obligations apply independently to each shard. Section and figure
@@ -143,7 +158,10 @@ RAFTKV.REQ clientId requestId cmd args...
 RAFTKV.REQ alice 42 INCR visits
 ```
 
-The proposed simplification is one outstanding wrapped write per client
+Wrapping a non-write such as GET, EXISTS or PING returns
+`-ERR RAFTKV.REQ requires a write command` before proposal.
+
+Allow one outstanding wrapped write per client
 per shard. Use a unique stable client ID, increasing request IDs and the
 same command and arguments on retry. Wait for a definitive result before
 advancing. Each shard replicates its own session table as part of the KV
@@ -159,6 +177,13 @@ If request 42 returned 7 internally and its reply was lost, the next leader
 must return 7 on retry even if another client has since incremented visits.
 Duplicate proposals can occupy multiple log positions. Only one changes
 the value. The guarantee covers effects, not delivery of replies.
+
+**Phase 4 regression test.** Start visits at 6. Commit Alice's wrapped
+INCR (ID 42), then another client's INCR, then Alice's duplicate in a
+second log slot. Applying that duplicate must return the saved result 7
+for ID 42 and leave visits at 8. Assert both replies and the final value.
+The one-outstanding-request rule lets the client advance only after it
+has received its reply. Late stale IDs after advancement never execute.
 
 **Recovery and compaction.** Store hard state and log updates in durable
 records. Restore the latest complete snapshot, validate the WAL and replay
