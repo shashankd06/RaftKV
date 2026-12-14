@@ -1,5 +1,6 @@
 """Mutate one durability rule at a time in a temporary translation unit."""
 import os
+import sys
 from pathlib import Path
 import subprocess
 import tempfile
@@ -37,12 +38,19 @@ cases += [
      "Ordering.DirectoryBeforeFirstReply", 616),
 ]
 
+chaos = "--chaos" in sys.argv
+if chaos:
+    cases = [(name, path, old, new, "Election.SeededSafety", None)
+             for name, path, old, new, _, _ in cases
+             if name in ("skip fsync", "vote reply before persist", "count unsynced leader")]
+
+survivors = []
 with tempfile.TemporaryDirectory() as temp:
     work = Path(temp)
     compiler = [os.getenv("CXX", "c++"), "-std=c++17", "-I.",
                 "-Ibuild/_deps/googletest-src/googletest/include"]
     objects = []
-    for name in ("ordering_test", "wal_test"):
+    for name in (["election_test"] if chaos else ["ordering_test", "wal_test"]):
         obj = work / (name + ".o")
         subprocess.run(compiler + ["-c", f"tests/{name}.cpp", "-o", obj], check=True)
         objects.append(obj)
@@ -57,10 +65,17 @@ with tempfile.TemporaryDirectory() as temp:
                                    "-Lbuild/lib", "-lgtest_main", "-lgtest", "-pthread",
                                    "-o", binary], check=True)
         args = ["--gtest_filter=" + test, "--gtest_brief=1"]
-        print(label, test, "seed", seed, flush=True)
+        print(label, test, "seeds 0-999" if chaos else f"seed {seed}", flush=True)
         result = subprocess.run([binary, *args], capture_output=True, text=True)
         print(result.stdout, result.stderr, flush=True)
         if result.returncode != 1 or "[  FAILED  ] " + test not in result.stdout:
-            raise RuntimeError("survived or crashed: " + label)
+            survivors.append(label)
+        if chaos: continue
         print("Restored", flush=True)
         subprocess.run(["build/raftkv_tests", *args], check=True)
+
+if survivors:
+    raise RuntimeError(f"survived or crashed: {survivors}")
+if chaos:
+    print("Restored chaos baseline", flush=True)
+    subprocess.run(["build/raftkv_tests", *args], check=True)

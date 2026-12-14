@@ -56,7 +56,27 @@ public:
             int timeout = timers.range(15, 30);
             log("timeout", id, timeout);
             return timeout;
-        }, files[id], [this](const Outbox& out) { published = out; });
+        }, files[id], [this, id](const Outbox& out) {
+            // Inspect what a crash at publication would leave, before the
+            // transition handler returns and before the simulator sends it.
+            if (!out.empty()) {
+                const auto& msg = out.front().message;
+                if ((msg.kind == Kind::VoteReply && msg.granted) ||
+                    msg.kind == Kind::RequestVote || msg.kind == Kind::AppendEntries) {
+                    FaultFile image;
+                    image.linked = files[id].linked;
+                    image.stable = files[id].stable;
+                    image.crash();
+                    Wal recovered(image);
+                    const auto& actual = recovered.recovered();
+                    const auto& wanted = nodes[id]->state();
+                    if (actual.term != wanted.term || actual.votedFor != wanted.votedFor ||
+                        actual.log != wanted.log)
+                        throw std::logic_error("published before durable state");
+                }
+            }
+            published = out;
+        });
         check(id, nodes[id].get());
         net.restart(id);
         recovering = false;

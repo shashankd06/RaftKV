@@ -2,6 +2,7 @@
 #include "storage/wal.h"
 #include <functional>
 #include <stdexcept>
+#include <system_error>
 
 namespace raftkv {
 
@@ -14,6 +15,8 @@ enum class Boundary { BeforeWrite, AfterWrite, BeforeSync, AfterSync, BeforeDir,
 struct FaultFile final : File {
     std::string bytes, stable;
     bool linked = false;
+    bool failSync = false;
+    unsigned syncAttempts = 0;
     std::function<void(Boundary)> visit = [](Boundary) {};
 
     std::string readAll() override { return bytes; }
@@ -28,7 +31,9 @@ struct FaultFile final : File {
         visit(Boundary::AfterWrite);
     }
     void sync() override {
+        ++syncAttempts;
         visit(Boundary::BeforeSync);
+        if (failSync) throw std::system_error(std::make_error_code(std::errc::io_error));
         stable = bytes;
         visit(Boundary::AfterSync);
     }

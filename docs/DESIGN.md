@@ -192,6 +192,19 @@ It syncs both the file and parent directory before use, including first
 creation. No Phase 3 path renames a file. Any future rename must also
 sync its destination directory before relying on it.
 
+A complete final record with a bad CRC is discarded as a torn tail.
+This favors recovery after interrupted appends. If storage silently
+corrupts a previously synced last record, that policy can lose a vote
+or acknowledged entry. Such corruption is outside our failure model.
+Interior checksum failure stops recovery.
+
+An fsync error is fatal. The driver blocks all new inputs and publication.
+Destroy the replica and close the failed handle without retrying fsync.
+After storage health is restored, open a fresh handle and validate the WAL
+before rejoining. Retrying a failed sync cannot establish that previously
+failed dirty pages were written. The fault-file test models loss of the
+failed write and checks that no second sync reaches the failed handle.
+
 ### Crash and restart
 
 Only term, vote and log are recovered. A new follower starts with zero

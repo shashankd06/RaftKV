@@ -123,6 +123,29 @@ TEST(Ordering, ConflictReplacementSurvives) {
     }
 }
 
+TEST(Ordering, FsyncErrorRequiresNewHandle) {
+    FaultFile file;
+    int replies = 0;
+    {
+        Replica node(0, 3, [] { return 12; }, file, [&](const Outbox&) { ++replies; });
+        node.receive(1, {Kind::RequestVote, 3});
+        file.failSync = true;
+        auto before = file.syncAttempts;
+        EXPECT_THROW(node.receive(2, {Kind::RequestVote, 4}), std::system_error);
+        EXPECT_THROW(node.tick(), std::logic_error);
+        EXPECT_THROW(node.receive(2, {Kind::RequestVote, 4}), std::logic_error);
+        EXPECT_THROW(node.takeCommitted(), std::logic_error);
+        EXPECT_EQ(replies, 1);
+        EXPECT_EQ(file.syncAttempts, before + 1);
+    }
+    FaultFile reopened;
+    reopened.linked = true;
+    reopened.bytes = reopened.stable = file.stable;
+    Replica restored(0, 3, [] { return 12; }, reopened, [](const Outbox&) {});
+    EXPECT_EQ(restored.state().term, 3u);
+    EXPECT_EQ(restored.state().votedFor, 1);
+}
+
 TEST(Ordering, DirectoryBeforeFirstReply) {
     SCOPED_TRACE("seed 616");
     FaultFile disk;

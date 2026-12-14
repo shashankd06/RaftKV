@@ -9,6 +9,9 @@ an injected fault model. The WAL grows without compaction and recovery
 currently reads the entire file. There is no server, snapshot, client
 protocol or KV engine yet. Applied commands are an ordered test history.
 
+A kill -9 test covers process crashes only. The OS can retain dirty pages.
+Only the fault-injecting file layer models power loss in these tests.
+
 ## Build and test
 
 Use Linux, CMake 3.24 or newer, a C++17 compiler and Make or Ninja.
