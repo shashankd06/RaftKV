@@ -17,10 +17,11 @@ FetchContent_MakeAvailable(googletest)
 
 enable_testing()
 include(GoogleTest)
-add_library(raftkv_core raft/node.cpp storage/wal.cpp storage/disk_file.cpp storage/replica.cpp kv/machine.cpp kv/service.cpp)
+add_library(raftkv_core raft/node.cpp storage/wal.cpp storage/disk_file.cpp storage/replica.cpp kv/machine.cpp kv/service.cpp server/resp.cpp)
 target_include_directories(raftkv_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 add_executable(raftkv_tests
     tests/smoke_test.cpp
+    tests/resp_test.cpp
     tests/transport_test.cpp
     tests/node_test.cpp
     tests/election_test.cpp
