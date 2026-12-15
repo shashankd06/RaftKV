@@ -22,6 +22,7 @@ target_include_directories(raftkv_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 add_executable(raftkv_tests
     tests/smoke_test.cpp
     tests/resp_test.cpp
+    tests/conformance_test.cpp
     tests/wire_test.cpp
     tests/transport_test.cpp
     tests/node_test.cpp
@@ -39,3 +40,10 @@ add_executable(raftkv_tests
 target_link_libraries(raftkv_tests PRIVATE raftkv_core GTest::gtest_main)
 gtest_discover_tests(raftkv_tests TEST_FILTER "-Election.SeededSafety:History.*" PROPERTIES LABELS fast)
 gtest_discover_tests(raftkv_tests TEST_FILTER "Election.SeededSafety:History.*" PROPERTIES LABELS long)
+add_executable(raftkv server/main.cpp)
+target_link_libraries(raftkv PRIVATE raftkv_core)
+target_compile_definitions(raftkv_tests PRIVATE SCENARIOS="${CMAKE_CURRENT_SOURCE_DIR}/tests/scenarios.tsv")
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+add_test(NAME Process.Live COMMAND ${Python3_EXECUTABLE} -B
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/live.py $<TARGET_FILE:raftkv>)
+set_tests_properties(Process.Live PROPERTIES LABELS "fast;process" TIMEOUT 60)

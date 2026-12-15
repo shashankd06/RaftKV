@@ -1,0 +1,16 @@
++PONG	PING
+_	GET	missing
++OK	SET	counter	6
+:7	RAFTKV.REQ	alice	42	INCR	counter
+:8	INCR	counter
+:7	RAFTKV.REQ	alice	42	INCR	counter
+$8	GET	counter
+:1	EXISTS	counter
+-ERR stale request	RAFTKV.REQ	alice	41	INCR	counter
+-ERR request ID reused	RAFTKV.REQ	alice	42	DEL	counter
+-ERR RAFTKV.REQ requires a write command	RAFTKV.REQ	alice	43	GET	counter
+:1	DEL	counter
+:0	DEL	counter
+_	GET	counter
++OK	SET	counter	9223372036854775807
+-ERR increment would overflow	INCR	counter
