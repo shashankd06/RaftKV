@@ -1,5 +1,7 @@
 """Exercise one read/session mutation per binary and replay its clean control."""
 import os
+import re
+import sys
 from pathlib import Path
 import subprocess
 import tempfile
@@ -41,6 +43,11 @@ cases = [
      "History.SeededClients", 42),
 ]
 
+chaos = "--chaos" in sys.argv
+if chaos:
+    cases = [(label, path, old, new, "History.SeededClients", None)
+             for label, path, old, new, _, _ in cases[:5]]
+
 with tempfile.TemporaryDirectory() as temp:
     work = Path(temp)
     compiler = [os.getenv("CXX", "c++"), "-std=c++17", "-I.",
@@ -61,10 +68,18 @@ with tempfile.TemporaryDirectory() as temp:
                                    "-Lbuild/lib", "-lgtest_main", "-lgtest", "-pthread",
                                    "-o", binary], check=True)
         args = ["--gtest_filter=" + test, "--gtest_brief=1"]
-        env = dict(os.environ, RAFTKV_SEED=str(seed))
-        print(label, test, "seed", seed, flush=True)
-        result = subprocess.run([binary, *args], env=env, capture_output=True, text=True)
-        print(result.stdout, result.stderr, flush=True)
+        env = {k:v for k,v in os.environ.items() if not k.startswith("RAFTKV_")}
+        if seed is not None:
+            env["RAFTKV_SEED"] = str(seed)
+        print(label, test, "seed", "0-999" if chaos else seed, flush=True)
+        result = subprocess.run([binary, *args], cwd=work, env=env, capture_output=True, text=True)
+        if chaos:
+            seeds = sorted(set(map(int, re.findall(r"history_test.cpp:\d+: (\d+)\n", result.stdout))))
+            print(result.stdout[:400], "failing seeds", len(seeds), "first", seeds[:1])
+            if seeds:
+                env["RAFTKV_SEED"] = str(seeds[0])
+        else:
+            print(result.stdout, result.stderr, flush=True)
         if (result.returncode != 1 or "[  FAILED  ] " + test not in result.stdout or
                 "bad optional access" in result.stdout):
             raise RuntimeError("survived or crashed: " + label)
