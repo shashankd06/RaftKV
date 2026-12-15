@@ -17,6 +17,10 @@ public:
         log("seed", seed, size);
         if (!this->directory.empty()) {
             onApply = [this](int id, Counter index, const Entry& entry) {
+                if (pausedApply == id) {
+                    deferred.emplace_back(index, entry);
+                    return;
+                }
                 auto result = services[id]->apply(entry);
                 if (services[id]->lastApplied() != index) throw std::logic_error("apply lag");
                 auto [it, first] = results.emplace(index, result);
@@ -36,11 +40,24 @@ public:
         }
     }
 
+    int pausedClock = -1, pausedApply = -1;
+    std::vector<std::pair<Counter, Entry>> deferred;
+    void resumeApply() {
+        int id = pausedApply;
+        pausedApply = -1;
+        for (const auto& [index, entry] : deferred) {
+            onApply(id, index, entry);
+            check(id, nodes[id].get());
+        }
+        deferred.clear();
+    }
+    const Outbox& outgoing() const { return published; }
+
     void run(int ticks) {
         for (int tick = 0; tick < ticks; ++tick) {
             ++elapsed;
             for (int i = 0; i < size; ++i)
-                if (nodes[i]) execute(i, [&] { nodes[i]->tick(); });
+                if (i != pausedClock && nodes[i]) execute(i, [&] { nodes[i]->tick(); });
             net.tick();
         }
     }
