@@ -207,9 +207,10 @@ failed write and checks that no second sync reaches the failed handle.
 
 ### Crash and restart
 
-Only term, vote and log are recovered. A new follower starts with zero
-commit and delivery indexes, empty election and replication tracking and
-an empty state machine. An up-to-date heartbeat or new commitment drives
+Without a snapshot only term, vote and log survive. With a snapshot
+the new follower restores the map and sessions at its boundary. Commit,
+delivery and apply start at that index (zero without a snapshot). Election
+and replication tracking start empty. An up-to-date heartbeat or new commitment drives
 replay. Commit monotonicity is per process lifetime. The checker separately
 retains the longest observed applied sequence across lifetimes and verifies
 replay against it. The driver cannot access that test history.
@@ -312,7 +313,8 @@ an index and term. The service drops outstanding tickets on crash.
 the leader has committed in its term, return -TRYAGAIN. Capture the
 commit index and issue an empty AppendEntries probe with an exclusive
 round ID, even for requests sharing one logical tick. It references the
-sentinel and advertises no commit advance. Distinct successful responses
+original zero sentinel and advertises no commit advance. This tagged
+probe proves leadership contact only, even after compaction. Distinct successful responses
 in this term count only for their own round. Once a majority including
 the leader confirms, serve only after local apply reaches the captured
 index. Clear rounds on leadership loss or cancellation. A lost probe
@@ -344,6 +346,66 @@ faults. Each recovery uses a real WAL. The separate fault-file suite
 models power loss. Every vote publication is checked against a crash image
 at the exact callback boundary in that simulation, before returning to
 the network driver.
+
+## Phase 5 snapshots
+
+**Boundary.** The service serializes exactly the last applied index.
+The node also rejects compaction beyond its delivered entries. A committed
+batch can still be waiting for application. Counting it as applied would
+skip commands on reboot. KV01 stores the included index and term, counted
+key/value pairs and counted client sessions. Each session includes the
+last ID, encoded inner command and saved reply, including errors. Both
+tables use sorted binary names. Integers and lengths are little-endian
+64-bit fields and a 32-bit CRC covers the portable image.
+
+**Publication.** There is a single writer per replica. CK01 wraps the
+portable image with local term, vote, boundary and retained suffix, with
+a separate CRC. This makes the checkpoint sufficient to restart even
+during WAL replacement. Local votes never travel in InstallSnapshot.
+
+1. Write the sibling temporary file, fsync its contents, rename it over
+   the checkpoint and fsync the parent directory.
+2. Only now replace the WAL using the same four steps. Its checksummed
+   WAL5 header identifies the included index. The initial generation has
+   no header. Suffix lengths in subsequent records are relative to the
+   new sentinel. Never append to the renamed-away file descriptor.
+3. On open discard temporary files. Atomic replacement selects the newest
+   published checkpoint that survived. If its generation exceeds the WAL
+   generation, sync the directory again and finish WAL replacement before
+   accepting input. An equal generation replays only subsequent deltas.
+   Reject a newer WAL with a missing checkpoint or an invalid published
+   image. Falling back after reclamation could silently lose committed
+   writes. The failure model excludes corruption of synced data.
+
+**Replication.** Raft section 7 permits replacing the prefix with its
+last index and term. Absolute indexes stay unchanged. Entry zero in the
+retained vector now holds the boundary term. A regular AppendEntries
+below it is rejected. A leader whose next index falls at or below its
+own boundary sends a whole snapshot. A follower acknowledges a duplicate
+or older committed prefix without replacing anything. A newer install
+keeps a suffix only on an exact index and term match, replaces both maps
+and resets delivery to the boundary. A durable success advances match
+and next monotonically. A delayed reply cannot roll progress back.
+
+**Evidence.** The oracle expands compacted prefixes from its independently
+certified history for cross-node comparisons. It checks the restored
+machine against replay of that prefix. No replica reads the oracle.
+The histories pause an old leader's timer, commit on a majority and
+deliver pre-read replies late. They also pause application, force lag,
+interrupt creation or installation, and redeliver an old snapshot after
+a later commit. Counts of snapshots and installations cover completed
+operations. Send attempts include packets lost to a partition. The
+interruption count covers simulated process crashes. Only the injected
+file models power cuts, including both possible rename outcomes.
+
+Peak concurrency counts active attempts through reply or timeout.
+Timed-out attempts retain no response timestamp. Retrying a wrapped write
+can resolve its logical outcome. A new plain INCR cannot settle an earlier
+timed-out INCR. SeededClients deliberately leaves one such write per
+history. HighContention wraps the ambiguous write and checks that every
+logical write has a definitive reply. Post-snapshot hits require the
+retry to hit dedup and the same request to be present in a restored copy
+of the serving node's checkpoint.
 
 ## Simplifications and verification
 

@@ -3,10 +3,8 @@
 RaftKV is a C++17 project for learning how to build a replicated, sharded
 in-memory key-value store. Start with [the design](docs/DESIGN.md).
 
-**Phase 4** adds a replicated KV machine, client sessions, ReadIndex
-and a per-key linearizability checker. A simulated cluster can use real
-POSIX WAL files or the injected fault model. WAL size and recovery memory
-remain unbounded. There is no TCP server, RESP parser or snapshot yet.
+**Phase 5** adds snapshots, atomic WAL compaction and InstallSnapshot
+to the simulated Raft cluster. There is no TCP server or RESP parser yet.
 Commands are passed as binary-safe argument vectors in process.
 
 A kill -9 test covers process crashes only. The OS can retain dirty pages.
@@ -31,12 +29,18 @@ To see the seed count, run the property test directly.
 ## Client histories
 
 ```sh
-./build/raftkv_tests --gtest_filter=History.SeededClients
+RAFTKV_METRICS=build/clients.csv ./build/raftkv_tests --gtest_filter=History.SeededClients
+RAFTKV_METRICS=build/hot.csv ./build/raftkv_tests --gtest_filter=History.HighContention
+./build/raftkv_tests --gtest_filter='Snapshot.*:Read.MinorityAfterMajorityWrite'
 ```
 
 Each seed uses independent POSIX WALs under a fresh working-directory
 subdirectory, closes and reopens a replica after a simulated crash, and
-checks a concurrent single-key workload. This test needs writable disk
+checks concurrent operations on two keys. SeededClients runs 1,000
+histories. HighContention adds 16 eight-operation batches to each of 20
+histories. The CSV records per-seed peak active calls, attempts without
+a response, unresolved writes and checker nanoseconds. Use a separate
+output file for each test. This test needs writable disk
 space and can be slow on filesystems with expensive fsync. The reported
 checker time sums only history validation calls. It is not server latency.
 
@@ -101,7 +105,7 @@ cmp build/42-a.trace build/42-b.trace
 Each trace line begins with a logical tick and event. State fields are
 node, role, term, vote, last index and applied index. Packet fields are endpoints,
 message kind, term, token, grant flag, index, log term, leader commit,
-entry term and command. Enum values follow declaration
+entry term and command, read round and snapshot CRC. Enum values follow declaration
 order in node.h. Run the same loop with `History.SeededClients` and different filenames
 to compare client histories. Both trace files can contain raw binary
 command bytes. CI compares each digest between GCC and Clang/libc++.
@@ -129,6 +133,8 @@ python3 tools/check_divergence.py
 python3 tools/check_storage_mutations.py
 python3 tools/check_storage_mutations.py --chaos
 python3 tools/check_kv_mutations.py
+python3 tools/check_kv_mutations.py --chaos
+python3 tools/check_snapshot_mutations.py
 ```
 
 ### Sanitizers
@@ -140,7 +146,15 @@ cmake --build build/san -j 3
 ctest --test-dir build/san --output-on-failure
 ```
 
-## Planned limits
+## Snapshots
+
+See [the crash protocol](docs/DESIGN.md#phase-5-snapshots) and
+[the tests](tests/snapshot_test.cpp). The driver checks the configurable
+applied-entry threshold after each transition. The history tests use five.
+Snapshot mutation transcripts go under build/snapshot-mutants. The history
+filter excludes all directed tests, including the power-loss tests.
+
+## Limits
 
 - Local, single-region deployment on trusted hosts. No TLS or authentication.
   Processes on one host share a failure domain.
@@ -149,6 +163,10 @@ ctest --test-dir build/san --output-on-failure
 - RESP2 subset only. No expiration. Plain commands have at-least-once retry
   semantics. Duplicate suppression requires `RAFTKV.REQ`, stable IDs and
   one outstanding wrapped write per client per shard. Session count can grow.
+- Checkpoints and single-message installs are synchronous and require
+  memory for whole images. The WAL can grow if application stalls or
+  elections keep occurring without progress. Recovery keeps one published
+  generation and fails closed on a corrupt published checkpoint.
 - The dataset and sessions must fit in memory. No eviction or session expiry.
 - Linearizable operations require a reachable majority. No stale follower
   reads, lease reads or synchronized-clock assumptions.
