@@ -35,4 +35,5 @@ add_executable(raftkv_tests
     tools/linearizable.cpp
 )
 target_link_libraries(raftkv_tests PRIVATE raftkv_core GTest::gtest_main)
-gtest_discover_tests(raftkv_tests)
+gtest_discover_tests(raftkv_tests TEST_FILTER "-Election.SeededSafety:History.*" PROPERTIES LABELS fast)
+gtest_discover_tests(raftkv_tests TEST_FILTER "Election.SeededSafety:History.*" PROPERTIES LABELS long)

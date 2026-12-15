@@ -136,7 +136,7 @@ void contention(Clients& clients, int leader, SplitMix64& random) {
     }
 }
 
-void histories(bool hot) {
+void histories(bool hot, bool power = false) {
     const char* selected = std::getenv("RAFTKV_SEED");
     unsigned first = selected ? std::stoul(selected) : 0;
     ASSERT_LT(first, 1000u);
@@ -156,13 +156,13 @@ void histories(bool hot) {
     Stats stats;
     std::vector<int> counts;
     std::chrono::nanoseconds checkerTime{};
-    for (unsigned seed = first; seed < (selected ? first + 1 : hot ? 20 : 1000); ++seed) {
+    for (unsigned seed = first; seed < (selected ? first + 1 : 1000); ++seed) {
         auto exercise = [&] {
             SCOPED_TRACE(seed);
             try {
                 Directory directory;
                 int size = seed % 2 ? 5 : 3;
-                Cluster c(size, seed, trace.is_open() ? &trace : nullptr, directory.path);
+                Cluster c(size, seed, trace.is_open() ? &trace : nullptr, power ? "" : directory.path, power);
                 c.threshold = 5;
                 SplitMix64 random(seed + 4);
                 Clients clients{c, stats};
@@ -206,7 +206,7 @@ void histories(bool hot) {
                 int lag = (leader + 1) % size;
                 c.isolate(lag);
                 c.cutNode = seed % 2 ? (leader + 2) % size : lag;
-                c.cutPoint = (seed / 2) % 10;
+                c.cutPoint = (seed / 2) % (power ? 16 : 10);
                 for (int batch = 0; batch < 4; ++batch) {
                     auto a = clients.begin(leader, {"INCR","visits"});
                     auto b = clients.begin(leader, {"SET","x",std::to_string(batch)});
@@ -222,6 +222,10 @@ void histories(bool hot) {
                 ASSERT_GT(c.base(lag), 0u);
                 ASSERT_EQ(c.image(lag), c.image(leader));
                 ASSERT_GT(c.sent, 0u);
+                if (power) {
+                    SplitMix64 bits(seed + 10000);
+                    c.verifyCorruption(lag, bits);
+                }
                 auto saved = clients.begin(leader, req, true);
                 c.run(10);
                 clients.finish(saved);
@@ -378,6 +382,7 @@ void histories(bool hot) {
     EXPECT_GE(stats.changes, n);
 }
 TEST(History, SeededClients) { histories(false); }
+TEST(History, SnapshotPower) { histories(false, true); }
 TEST(History, HighContention) { histories(true); }
 } // namespace
 } // namespace raftkv

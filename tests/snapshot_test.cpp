@@ -286,4 +286,31 @@ TEST(Snapshot, LostAckAtFollowerBoundary) {
     leader.receive(2, success);
     EXPECT_EQ(leader.commitIndex(), 2u);
 }
+
+TEST(Snapshot, LiveDataScaling) {
+    for (int keys : {100, 1000}) for (int clients : {100, 1000}) {
+        FaultFile disk;
+        Replica node(0, 3, [] { return 20; }, disk, [](auto&) {});
+        Service service(node);
+        std::size_t baseline = 0, peak = 0;
+        for (Counter i = 1; i <= 20000; ++i) {
+            auto cmd = encode({"RAFTKV.REQ", std::to_string(1000 + i % clients),
+                               std::to_string(100000 + i), "SET",
+                               std::to_string(1000 + i % keys), "value"});
+            node.receive(1, {Kind::AppendEntries,1,0,false,i-1,i == 1 ? 0u : 1u,i,Entry{1,cmd}});
+            service.apply(node.takeCommitted().at(0));
+            peak = std::max(peak, disk.bytes.size());
+            if (service.due(100)) service.compact();
+            if (i == 2000) baseline = disk.snapshot.size();
+            if (i == 2000 || i == 20000) {
+                EXPECT_EQ(baseline, disk.snapshot.size());
+                EXPECT_EQ(disk.bytes.size(), 16u);
+                EXPECT_LT(peak, 16000u);
+                std::cout << "keys=" << keys << " clients=" << clients << " ops=" << i
+                          << " checkpoint=" << disk.snapshot.size() << " WAL=" << disk.bytes.size()
+                          << " peakWAL=" << peak << '\n';
+            }
+        }
+    }
+}
 } // namespace raftkv

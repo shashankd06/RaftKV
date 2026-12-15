@@ -37,7 +37,7 @@ RAFTKV_METRICS=build/hot.csv ./build/raftkv_tests --gtest_filter=History.HighCon
 Each seed uses independent POSIX WALs under a fresh working-directory
 subdirectory, closes and reopens a replica after a simulated crash, and
 checks concurrent operations on two keys. SeededClients runs 1,000
-histories. HighContention adds 16 eight-operation batches to each of 20
+histories. HighContention adds 16 eight-operation batches to each of 1,000
 histories. The CSV records per-seed peak active calls, attempts without
 a response, unresolved writes and checker nanoseconds. Use a separate
 output file for each test. This test needs writable disk
@@ -172,3 +172,20 @@ filter excludes all directed tests, including the power-loss tests.
   reads, lease reads or synchronized-clock assumptions.
 - Crash recovery assumes durable storage honors fsync. No Byzantine faults,
   disk loss or corruption beyond a torn final WAL record.
+
+## Test suites
+
+After configuring and building, run the short checks or the seeded workloads independently.
+CI runs both on each compiler. An unfiltered CTest run includes both.
+
+```sh
+ctest --test-dir build -L fast --output-on-failure
+ctest --test-dir build -L long -j 2 --output-on-failure
+python3 tools/check_snapshot_mutations.py
+```
+
+Each long workload runs 1,000 seeds. SnapshotPower uses the fault file.
+Each seed cuts one of the 16 before/after points in checkpoint and WAL
+publication on a creator or installer. It corrupts separate copies of the
+checkpoint file and the portable image. The mutation script runs only
+SnapshotPower for its chaos verdict. HighContention uses the POSIX WAL.

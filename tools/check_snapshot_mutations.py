@@ -46,7 +46,7 @@ def trial(case):
     test = "Snapshot." + name
     lines = [f"{label} seed {seed}"]
     for exe, target, expected in [(binary, test, 1), (root / "build/raftkv_tests", test, 0),
-                                  (binary, "History.SeededClients", None)]:
+                                  (binary, "History.SnapshotPower", None)]:
         result = subprocess.run([exe, "--gtest_filter=" + target, "--gtest_brief=1"],
                                 cwd=work, text=True, capture_output=True,
                                 env={k:v for k,v in os.environ.items() if not k.startswith("RAFTKV_")})

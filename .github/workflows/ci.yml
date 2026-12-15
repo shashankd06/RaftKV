@@ -23,11 +23,17 @@ jobs:
       CXXFLAGS: ${{ matrix.flags }}
     steps:
       - uses: actions/checkout@v5
+      - name: Install Redis tools
+        run: sudo apt-get update && sudo apt-get install -y redis-tools
       - name: Install libc++
         if: matrix.cxx == 'clang++'
         run: sudo apt-get update && sudo apt-get install -y libc++-dev libc++abi-dev
       - name: Configure, build and test
-        run: cmake -B build && cmake --build build && ctest --test-dir build
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j 2
+          ctest --test-dir build -L fast
+          ctest --test-dir build -L long -j 2
         env:
           CTEST_OUTPUT_ON_FAILURE: "1"
       - name: Hash seed 42

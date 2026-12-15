@@ -10,12 +10,12 @@ namespace raftkv {
 
 class Cluster : public Invariants {
 public:
-    Cluster(int size, unsigned seed, std::ostream* trace = nullptr, std::string directory = {})
+    Cluster(int size, unsigned seed, std::ostream* trace = nullptr, std::string directory = {}, bool power = false)
         : Invariants(size), net(seed), size(size), timers(seed + 1),
           cuts(seed + 3), files(size), directory(std::move(directory)),
-          disks(size), nodes(size), services(size), trace(trace) {
+          disks(size), nodes(size), services(size), power(power), trace(trace) {
         log("seed", seed, size);
-        if (!this->directory.empty()) {
+        if (power || !this->directory.empty()) {
             onApply = [this](int id, Counter index, const Entry& entry) {
                 if (pausedApply == id) {
                     deferred.emplace_back(index, entry);
@@ -31,7 +31,15 @@ public:
         }
         net.afterEvent = [this] { checkNetwork(); };
         for (int i = 0; i < size; ++i) {
-            files[i].visit = [this, i](Boundary b) { boundary(i, b); };
+            if (power) files[i].point = [this, i](const char* step) {
+                if (cutNode == i && cutPoint-- == 0) {
+                    log("power-cut", i, step);
+                    cutNode = -1;
+                    ++snapshotCrashes;
+                    throw PowerLoss();
+                }
+            };
+            else files[i].visit = [this, i](Boundary b) { boundary(i, b); };
             restart(i);
             net.onReceive(i, [this, i](int from, const Message& msg) {
                 packet("receive", from, i, msg);
@@ -76,7 +84,7 @@ public:
         nodes[id].reset();
         disks[id].reset();
         net.crash(id);
-        files[id].crash(retain);
+        files[id].crash(retain, power && cuts.range(0, 1));
         check(id, nullptr);
     }
 
@@ -90,7 +98,7 @@ public:
         }
         file->boundary = [this, id](bool snapshot, const char* step) {
             log("file", id, snapshot, step);
-            if (id == cutNode && cutPoint-- == 0) {
+            if (!power && id == cutNode && cutPoint-- == 0) {
                 cutNode = -1;
                 ++snapshotCrashes;
                 throw PowerLoss();
@@ -103,7 +111,7 @@ public:
         }, *file, [this, id](const Outbox& out) {
             // Inspect what a crash at publication would leave, before the
             // transition handler returns and before the simulator sends it.
-            if (!disks[id] && !out.empty()) {
+            if (!power && !disks[id] && !out.empty()) {
                 const auto& msg = out.front().message;
                 if ((msg.kind == Kind::VoteReply && msg.granted) ||
                     msg.kind == Kind::RequestVote || msg.kind == Kind::AppendEntries) {
@@ -121,7 +129,7 @@ public:
             }
             published = out;
         });
-        if (disks[id]) services[id] = std::make_unique<Service>(*nodes[id]);
+        if (power || disks[id]) services[id] = std::make_unique<Service>(*nodes[id]);
         check(id, nodes[id].get());
         if (services[id] && base(id)) verifyImage(id);
         net.restart(id);
@@ -146,7 +154,38 @@ public:
     Counter threshold = 0, snapshots = 0, installs = 0, sent = 0, snapshotCrashes = 0;
     Counter base(int id) const { return nodes[id]->state().base; }
     std::string image(int id) const { return services[id]->image(); }
+    void verifyCorruption(int id, SplitMix64& rng) {
+        // Fork the last durable checkpoint. The outer file CRC and the
+        // portable image CRC must each detect damage independently.
+        auto copy = files[id];
+        copy.point = [](const char*) {};
+        copy.boundary = {};
+        copy.crash();
+        auto flip = [&](std::string& bytes) {
+            int pos = rng.range(0, int(bytes.size()) - 1);
+            bytes[pos] ^= 1 << rng.range(0, 7);
+        };
+        auto inner = Wal(copy).recovered();
+        flip(copy.snapshot);
+        EXPECT_THROW({ Wal damaged(copy); }, std::runtime_error);
+        flip(inner.snapshot);
+        EXPECT_THROW(Machine::restore(inner.snapshot, inner.base, inner.log.front().term),
+                     std::runtime_error);
+    }
     void verifyImage(int id) {
+        if (power) {
+            auto disk = files[id];
+            disk.point = [](const char*) {};
+            disk.boundary = {};
+            disk.crash();
+            Wal recovery(disk);
+            const auto& expected = nodes[id]->state();
+            const auto& actual = recovery.recovered();
+            if (actual.snapshot != expected.snapshot || actual.log != expected.log ||
+                actual.base != expected.base || actual.term != expected.term ||
+                actual.votedFor != expected.votedFor)
+                throw std::logic_error("checkpoint not durable at publication");
+        }
         Machine expected;
         for (Counter i = 0; i < base(id); ++i) expected.apply(applied[id].at(i).command);
         auto& state = nodes[id]->state();
@@ -290,7 +329,7 @@ private:
             if (services[id] && services[id]->due(threshold)) compact(id);
         } catch (const PowerLoss&) {
             auto& file = files[id];
-            int unsynced = int(file.bytes.size() - file.stable.size());
+            int unsynced = file.staging ? 0 : int(file.bytes.size() - file.stable.size());
             int retain = cuts.range(0, unsynced);
             log("power-loss", id, int(selected), retain, unsynced);
             crash(id, retain);
@@ -318,6 +357,7 @@ private:
     std::vector<std::unique_ptr<Service>> services;
     std::map<Counter, Result> results;
     Outbox published;
+    bool power;
     bool recovering = false;
     Boundary selected = Boundary::BeforeWrite;
 
