@@ -302,7 +302,7 @@ four-byte unsigned big-endian size before each argument. The empty byte
 string belongs only to a Raft no-op. The decoder checks length and
 arity before reading arguments. The internal reply tags are + for
 status, : for integer, $ for present bytes, _ for absence and - for an
-error. These are in-process results. RESP framing comes in Phase 6.
+error. These are in-process results. The server maps these tags to RESP2 frames.
 A single ordered apply transition updates the key and session together.
 INCR parses signed decimal int64 with full consumption and checks overflow
 before addition. Both error results are cacheable. Reboot rebuilds values
@@ -419,7 +419,74 @@ of the serving node's checkpoint.
   retained history, not dataset or session growth.
 - Use a single ordered input stream per replica. Synchronous persistence
   can delay heartbeats. Measure that cost before optimizing it.
-- Start with seeded elections and conflicting logs. Add crash and torn-write
-  injection when persistence exists, then check concurrent histories,
-  snapshot recovery, real process failover and slot routing. Until durable
-  storage exists, simulation cannot establish crash-recovery safety.
+- Seeded simulation checks cross-node invariants. Live tests check external
+  behavior through process crashes, peer faults and disk recovery. Real TCP
+  schedules depend on OS timing. Only simulated traces replay byte-for-byte.
+
+## Phase 6 networking
+
+**Process ownership.** One replica takes a nonblocking exclusive flock on
+its data directory before opening its WAL. The launcher uses distinct
+directories and ports. Bind addresses are fixed at 127.0.0.1. Use only
+trusted local peers. Cluster and node IDs detect misconfiguration. They
+are plaintext assertions that another local process could forge. There is
+no authentication, encryption or Byzantine fault tolerance.
+
+**Peer lifecycle.** The lower ID initiates a full-duplex stream to the
+higher ID. Every frame starts with RK01 and a four-byte little-endian
+payload length from 1 through 8 MiB. Each side checks the cluster string,
+source and destination IDs before accepting messages. The accepting side
+requires a smaller configured member. The dialer requires exactly its
+configured target. A second active connection for a peer is rejected.
+An H payload carries one-byte source and destination IDs followed by the
+cluster name. An M payload carries a one-byte RPC kind, seven little-endian
+64-bit counters, two flags, optional entry term and command, then the
+snapshot field. Variable byte strings use 64-bit little-endian lengths.
+
+Readiness does not guarantee a whole frame. The receiver waits for all
+declared bytes and the sender keeps the unwritten suffix. At most two
+maximum-sized framed messages (16 MiB plus 16 bytes) may be pending per
+peer. If a new RPC cannot fit, drop that new RPC. Messages while disconnected
+are also dropped. Never evict a partial frame. Raft retries replication and
+clients may have to retry a timed-out read. EOF, socket errors, 100 ticks
+without a completed handshake or 300 ticks without a complete peer message
+trigger disconnect. Dial backoff doubles from 2 to 100 ticks with an
+additional uniform jitter of zero through the current backoff. The peer
+listener caps active plus half-open sockets at 32.
+
+**Client limits.** One flat array of 1–8 bulk strings, at most 64 KiB per
+bulk. No nesting, inline commands, null request fields or SET options.
+Each client has a 256 KiB input budget including queued wire lengths,
+256 queued calls and a separate output buffer. Stop filling output at
+128 KiB plus at most one reply. At most 256 clients can connect.
+Malformed or truncated requests produce an error before closing when
+the stream remains writable. PING can finish while a preceding write is
+pending. Only the head reply retires. State-dependent calls from one
+connection execute in order. Independent connections can overlap. A pending
+ticket times out after 300 logical ticks and can still have an effect.
+TRYAGAIN includes a leader hint, which can be stale. GET and EXISTS use
+ReadIndex. No follower reads are enabled.
+
+**Timing and persistence.** The server samples a monotonic clock and
+supplies logical 10 ms ticks. Heartbeats are due every three ticks and
+elections use 30–55 ticks. A blocking fsync or checkpoint delays the loop
+and may cause several ticks to be processed together. No leases depend
+on this clock. All incoming Raft traffic goes through Replica. Its finish
+method persists before calling the TCP publisher. No callback can process
+an acknowledgement while the local append is syncing. Storage failures
+exit the process. Logs identify node, term, role, transitions, scheduled
+heartbeat publication times and WAL sync durations in microseconds.
+
+The latency experiment injects a stall immediately before the actual WAL
+fsync on the elected leader via RAFTKV_DELAY_FILE. RAFTKV_SYNC_DELAY_MS
+sets a fixed stall for the vote ordering test. Both default to disabled.
+The reported sync time includes the injected delay. Heartbeat gaps use
+consecutive scheduled replication timestamps across the group, including
+a new leader after failover. They measure publication, not network receipt.
+This experiment does not measure throughput.
+
+**Compaction.** The server checks for 32 applied entries after a transition.
+It defers compaction when the image plus framing allowance exceeds the
+8 MiB cap. This avoids creating a checkpoint a lagging peer cannot receive.
+Such a workload can grow the WAL and consume additional memory. Whole
+snapshot transfer and synchronous fsync limit the scale of this version.

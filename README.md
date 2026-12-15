@@ -3,16 +3,21 @@
 RaftKV is a C++17 project for learning how to build a replicated, sharded
 in-memory key-value store. Start with [the design](docs/DESIGN.md).
 
-**Phase 5** adds snapshots, atomic WAL compaction and InstallSnapshot
-to the simulated Raft cluster. There is no TCP server or RESP parser yet.
-Commands are passed as binary-safe argument vectors in process.
+**Phase 6** runs one Raft group over loopback TCP. Each replica owns
+a WAL, snapshots, a RESP2 frontend and a single epoll loop. Sharding
+has not started. Use only trusted clients and peers. There is **no TLS
+or authentication**, including on the peer port.
 
 A kill -9 test covers process crashes only. The OS can retain dirty pages.
 Only the fault-injecting file layer models power loss in these tests.
 
 ## Build and test
 
-Use Linux, CMake 3.24 or newer, a C++17 compiler and Make or Ninja.
+Use Linux, CMake 3.24 or newer, a C++17 compiler, Make or Ninja,
+Python 3.9+ and redis-tools (redis-cli and redis-benchmark). The tests
+need permission to bind loopback sockets. On Ubuntu the Redis programs
+come from the redis-tools package. For an extracted prefix, add
+`-DRAFTKV_REDIS_PREFIX=/path/to/usr` when configuring.
 The first configure needs HTTPS access to GitHub for GoogleTest v1.15.2.
 CMake verifies the archive's SHA-256 digest.
 
@@ -25,6 +30,65 @@ To see the seed count, run the property test directly.
 ```sh
 ./build/raftkv_tests --gtest_filter=Election.SeededSafety
 ```
+
+## Run a cluster
+
+```sh
+python3 -B tools/cluster.py --binary build/raftkv --dir build/demo --base 7100
+```
+
+The launcher prints three PIDs and the elected client port. In another
+terminal use that port in place of 7100 below. Control-C stops the launcher
+and its children. Restart the same configuration to recover data.
+
+```sh
+redis-cli -p 7100 PING
+redis-cli -p 7100 SET counter 6
+redis-cli -p 7100 RAFTKV.REQ alice 42 INCR counter
+redis-cli -p 7100 GET counter
+```
+
+The client ports are 7100–7102 and the peer ports are 7103–7105.
+A follower returns TRYAGAIN with its last leader address or unknown.
+Redis CLI does not follow this hint automatically. Retry on the current
+leader with the same wrapped ID and arguments after an ambiguous write.
+A plain retry can execute twice. PING is local on every node.
+
+For manual deployment run one command per node, changing the first
+argument and directory. IDs must be contiguous from zero. Keep each
+directory dedicated to the same cluster and ID. The exclusive lock
+prevents concurrent owners, but cannot detect later reassignment.
+
+```sh
+build/raftkv 0 demo build/demo/0 0:7103:7100 1:7104:7101 2:7105:7102
+```
+
+Only RESP2 arrays of bulk strings are supported. Commands are PING, GET,
+SET, DEL, EXISTS, INCR and RAFTKV.REQ. No inline syntax, expiration or
+SET options. See [wire limits and timing](docs/DESIGN.md#phase-6-networking).
+
+## Real process tests
+
+```sh
+python3 -B tests/live.py build/raftkv
+python3 -B tests/proxy_test.py build/raftkv build/check_history
+python3 -B tests/latency.py build/raftkv
+python3 tools/check_network_mutations.py
+```
+
+The live test uses temporary data directories, kills only its own child
+processes, checks the shared simulator scenarios and runs redis-benchmark
+as a smoke test. The proxy test prints the timestamped history before
+feeding it to the same C++ checker used by the simulator. A standalone
+proxy listening on 7201 and forwarding to peer port 7104 can be started with
+
+```sh
+python3 -B tools/faultproxy.py 7201 7104 '[[0,500,"delay",15],[500,1500,"partition"]]'
+```
+
+Rows use elapsed milliseconds, an exclusive end time, an action and
+optional delay milliseconds. Other actions are drop, duplicate and close.
+Point the lower-ID member's route for that peer at the listening port.
 
 ## Client histories
 
@@ -146,6 +210,16 @@ cmake --build build/san -j 3
 ctest --test-dir build/san --output-on-failure
 ```
 
+Run ThreadSanitizer separately for the C++ process targets. Python
+orchestrates the tests and is outside TSan instrumentation.
+
+```sh
+cmake -B build/tsan -DFETCHCONTENT_SOURCE_DIR_GOOGLETEST="$PWD/build/_deps/googletest-src" \
+  -DCMAKE_CXX_FLAGS="-O1 -g1 -fno-omit-frame-pointer -no-pie -fsanitize=thread"
+cmake --build build/tsan -j 2 --target raftkv check_history
+ctest --test-dir build/tsan -L process --output-on-failure
+```
+
 ## Snapshots
 
 See [the crash protocol](docs/DESIGN.md#phase-5-snapshots) and
@@ -184,8 +258,10 @@ ctest --test-dir build -L long -j 2 --output-on-failure
 python3 tools/check_snapshot_mutations.py
 ```
 
-Each long workload runs 1,000 seeds. SnapshotPower uses the fault file.
+Each seeded workload runs 1,000 seeds. The long suite also measures WAL stalls. SnapshotPower uses the fault file.
 Each seed cuts one of the 16 before/after points in checkpoint and WAL
 publication on a creator or installer. It corrupts separate copies of the
 checkpoint file and the portable image. The mutation script runs only
-SnapshotPower for its chaos verdict. HighContention uses the POSIX WAL.
+SnapshotPower for its chaos verdict. HighContention uses POSIX WALs under /tmp, which may be tmpfs.
+SeededClients writes on the build filesystem. The timing and mutation
+experiments inject delays only when explicitly configured.
