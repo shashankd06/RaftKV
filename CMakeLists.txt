@@ -47,3 +47,8 @@ find_package(Python3 REQUIRED COMPONENTS Interpreter)
 add_test(NAME Process.Live COMMAND ${Python3_EXECUTABLE} -B
     ${CMAKE_CURRENT_SOURCE_DIR}/tests/live.py $<TARGET_FILE:raftkv>)
 set_tests_properties(Process.Live PROPERTIES LABELS "fast;process" TIMEOUT 60)
+add_executable(check_history tools/check_history.cpp tools/linearizable.cpp)
+target_link_libraries(check_history PRIVATE raftkv_core)
+add_test(NAME Process.Proxy COMMAND ${Python3_EXECUTABLE} -B
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/proxy_test.py $<TARGET_FILE:raftkv> $<TARGET_FILE:check_history>)
+set_tests_properties(Process.Proxy PROPERTIES LABELS "fast;process" TIMEOUT 45)
