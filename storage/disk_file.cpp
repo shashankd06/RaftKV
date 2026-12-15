@@ -13,14 +13,22 @@ namespace {
 }
 
 DiskFile::DiskFile(const std::string& path)
-    : directory(std::filesystem::absolute(path).parent_path()),
+    : directory(std::filesystem::absolute(path).parent_path()), name(path),
       fd(::open(path.c_str(), O_RDWR | O_CREAT | O_APPEND | O_CLOEXEC, 0600)) {
     if (fd < 0) error("open WAL");
+    if (::unlink((name + ".tmp").c_str()) < 0 && errno != ENOENT) {
+        int err = errno;
+        ::close(fd);
+        throw std::system_error(err, std::generic_category(), "discard temp");
+    }
 }
 
-DiskFile::~DiskFile() { ::close(fd); }
+DiskFile::~DiskFile() {
+    ::close(fd);
+    if (temp >= 0) ::close(temp);
+}
 
-std::string DiskFile::readAll() {
+static std::string readBytes(int fd) {
     std::string bytes;
     char buffer[8192];
     for (;;) {
@@ -34,7 +42,7 @@ std::string DiskFile::readAll() {
     }
 }
 
-void DiskFile::append(std::string_view bytes) {
+static void writeBytes(int fd, std::string_view bytes) {
     while (!bytes.empty()) {
         auto n = ::write(fd, bytes.data(), bytes.size());
         if (n < 0 && errno == EINTR) continue;
@@ -42,6 +50,45 @@ void DiskFile::append(std::string_view bytes) {
         if (n == 0) throw std::runtime_error("short WAL write");
         bytes.remove_prefix(n);
     }
+}
+
+std::string DiskFile::readAll() { return readBytes(fd); }
+void DiskFile::append(std::string_view bytes) { writeBytes(fd, bytes); }
+
+std::string DiskFile::readSnapshot() {
+    int input = ::open((name + ".snap").c_str(), O_RDONLY | O_CLOEXEC);
+    if (input < 0) {
+        if (errno == ENOENT) return {};
+        error("open snapshot");
+    }
+    std::string image;
+    try {
+        image = readBytes(input);
+    } catch (...) {
+        ::close(input);
+        throw;
+    }
+    ::close(input);
+    if (image.empty()) throw std::runtime_error("empty snapshot");
+    return image;
+}
+
+void DiskFile::stage(std::string_view bytes) {
+    temp = ::open((name + ".tmp").c_str(), O_RDWR | O_CREAT | O_EXCL | O_APPEND | O_CLOEXEC, 0600);
+    if (temp < 0) error("create temp");
+    writeBytes(temp, bytes);
+}
+
+void DiskFile::syncTemp() {
+    if (::fsync(temp) < 0) error("fsync temp");
+}
+
+void DiskFile::replace(bool snapshot) {
+    auto destination = snapshot ? name + ".snap" : name;
+    if (::rename((name + ".tmp").c_str(), destination.c_str()) < 0) error("rename");
+    if (!snapshot) std::swap(temp, fd);
+    ::close(temp);
+    temp = -1;
 }
 
 void DiskFile::truncateTo(std::size_t length) {

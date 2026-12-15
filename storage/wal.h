@@ -6,6 +6,10 @@ namespace raftkv {
 
 // One writer per WAL. All operations either finish or throw.
 struct File {
+    virtual std::string readSnapshot() = 0;
+    virtual void stage(std::string_view bytes) = 0;
+    virtual void syncTemp() = 0;
+    virtual void replace(bool snapshot) = 0;
     virtual ~File() = default;
     virtual std::string readAll() = 0;
     virtual void append(std::string_view bytes) = 0;
@@ -20,13 +24,18 @@ public:
     ~DiskFile() override;
     DiskFile(const DiskFile&) = delete;
     DiskFile& operator=(const DiskFile&) = delete;
+    std::string readSnapshot() override;
+    void stage(std::string_view bytes) override;
+    void syncTemp() override;
+    void replace(bool snapshot) override;
     std::string readAll() override;
     void append(std::string_view bytes) override;
     void truncateTo(std::size_t length) override;
     void sync() override;
     void syncDirectory() override;
 private:
-    std::string directory;
+    std::string directory, name;
+    int temp = -1;
     int fd;
 };
 

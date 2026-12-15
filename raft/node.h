@@ -38,7 +38,11 @@ using Outbox = std::vector<Send>;
 struct HardState {
     Counter term = 0;
     int votedFor = -1;
-    std::vector<Entry> log{{0, ""}}; // Index zero is a permanent common prefix.
+    std::vector<Entry> log{{0, ""}}; // The sentinel holds the last included term.
+    Counter base = 0;
+    std::string snapshot;
+    Counter last() const { return base + log.size() - 1; }
+    const Entry& at(Counter index) const { return log.at(index - base); }
 };
 
 enum class ReadStatus { Pending, Ready, Aborted };

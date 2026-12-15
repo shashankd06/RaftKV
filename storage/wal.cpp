@@ -43,12 +43,78 @@ void replay(HardState& state, std::string_view payload) {
         state.log.push_back({entryTerm, std::string(payload)});
     }
 }
+
+// The snapshot is independently restartable even if the WAL still belongs
+// to the previous generation. Include local hard state and the retained
+// suffix here. Only the portable state-machine image travels over Raft.
+std::string checkpoint(const HardState& state) {
+    std::string out = "CK01";
+    put(out, state.base);
+    put(out, state.term);
+    put(out, state.votedFor + 1);
+    field(out, state.snapshot);
+    for (auto& entry : state.log) {
+        put(out, entry.term);
+        field(out, entry.command);
+    }
+    return seal(std::move(out));
+}
+
+HardState load(std::string_view data) {
+    auto bytes = checked(data);
+    if (bytes.substr(0, 4) != "CK01") throw std::runtime_error("checkpoint format");
+    bytes.remove_prefix(4);
+    HardState state;
+    state.base = get(bytes);
+    state.term = get(bytes);
+    auto vote = get(bytes);
+    if (!state.base || vote > 5) throw std::runtime_error("checkpoint metadata");
+    state.votedFor = int(vote) - 1;
+    state.snapshot = field(bytes);
+    state.log.clear();
+    while (!bytes.empty()) state.log.push_back({get(bytes), field(bytes)});
+    if (state.log.empty() || !state.log.front().command.empty())
+        throw std::runtime_error("missing snapshot boundary");
+    return state;
+}
+
+std::string generation(Counter base) {
+    std::string header = "WAL5";
+    put(header, base);
+    return seal(std::move(header));
+}
+
+void publish(File& disk, std::string_view bytes, bool snapshot) {
+    disk.stage(bytes);
+    disk.syncTemp();
+    disk.replace(snapshot);
+    disk.syncDirectory();
+}
 } // namespace
 
 Wal::Wal(File& file) : file(file) {
+    auto image = file.readSnapshot();
+    if (!image.empty()) durable = load(image);
     auto bytes = file.readAll();
     std::string_view rest(bytes);
     std::size_t valid = 0;
+    Counter base = 0;
+    if (rest.substr(0, 4) == "WAL5") {
+        auto header = checked(rest.substr(0, 16));
+        header.remove_prefix(4);
+        base = get(header);
+        rest.remove_prefix(16);
+        valid = 16;
+    }
+    if (base > durable.base) throw std::runtime_error("missing durable snapshot");
+    if (base < durable.base) {
+        // A process crash can expose a rename before its directory sync.
+        // Fence the recovered name before retiring the previous generation.
+        auto& disk = file;
+        disk.syncDirectory();
+        publish(file, generation(durable.base), false);
+        return;
+    }
     while (rest.size() >= 12) {
         auto length = static_cast<std::uint32_t>(get(rest, 4));
         if (get(rest, 4) != ~length || length < 20)
@@ -72,6 +138,13 @@ Wal::Wal(File& file) : file(file) {
 }
 
 void Wal::persist(const HardState& state) {
+    if (state.base != durable.base) {
+        if (state.base < durable.base || state.snapshot.empty()) throw std::logic_error("bad checkpoint");
+        publish(file, checkpoint(state), true);
+        publish(file, generation(state.base), false);
+        durable = state;
+        return;
+    }
     std::size_t keep = 0;
     while (keep < durable.log.size() && keep < state.log.size() &&
            durable.log[keep] == state.log[keep]) ++keep;
