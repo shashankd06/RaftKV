@@ -137,6 +137,10 @@ def vote(c):
         if "ready port=" in c.log(2):
             break
         time.sleep(.01)
+    for bad in (b"H\0\x02other", b"H\0\x01demo", b"H\x02\x02demo"):
+        with socket.create_connection((HOST,c.peers[2]),3) as sock:
+            sock.sendall(frame(bad))
+            check(sock.recv(1),b"")
     with socket.create_connection((HOST,c.peers[2]),3) as sock, sock.makefile("rb") as stream:
         sock.sendall(frame(b"H\0\x02demo"))
         check(stream.read(15),frame(b"H\x02\0demo"))

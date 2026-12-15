@@ -59,3 +59,12 @@ set_tests_properties(Process.Proxy PROPERTIES LABELS "fast;process" TIMEOUT 45)
 add_test(NAME Process.Latency COMMAND ${Python3_EXECUTABLE} -B
     ${CMAKE_CURRENT_SOURCE_DIR}/tests/latency.py $<TARGET_FILE:raftkv>)
 set_tests_properties(Process.Latency PROPERTIES LABELS "long;process" TIMEOUT 40)
+
+# Packaged redis-tools are normally on PATH. An extracted prefix also
+# works on machines where installing system packages is undesirable.
+set(RAFTKV_REDIS_PREFIX "" CACHE PATH "Local Redis tools prefix (bin and lib)")
+if(RAFTKV_REDIS_PREFIX)
+    set_property(TEST Process.Live PROPERTY ENVIRONMENT_MODIFICATION
+        "PATH=path_list_prepend:${RAFTKV_REDIS_PREFIX}/bin"
+        "LD_LIBRARY_PATH=path_list_prepend:${RAFTKV_REDIS_PREFIX}/lib/${CMAKE_LIBRARY_ARCHITECTURE}")
+endif()
