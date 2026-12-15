@@ -60,10 +60,10 @@ class Cluster:
     def log(self, i):
         return (self.root/f"{i}.log").read_text(errors="replace")
 
-    def start(self, i, delay=0):
+    def start(self, i, delay=0, **env):
         with (self.root/f"{i}.log").open("ab") as log:
             self.procs[i] = subprocess.Popen(self.command(i), stdout=log, stderr=log,
-                env=dict(os.environ, RAFTKV_SYNC_DELAY_MS=str(delay)))
+                env=dict(os.environ, RAFTKV_SYNC_DELAY_MS=str(delay), **env))
 
     def stop(self, i, kill=False):
         process = self.procs.pop(i)

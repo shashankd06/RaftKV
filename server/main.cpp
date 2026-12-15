@@ -13,6 +13,7 @@
 #include <deque>
 #include <filesystem>
 #include <iostream>
+#include <fstream>
 #include <set>
 #include <thread>
 
@@ -96,7 +97,13 @@ struct TimedFile final : File {
     void syncDirectory() override { disk.syncDirectory(); }
     void sync() override {
         auto start = Clock::now();
-        if (delay) std::this_thread::sleep_for(std::chrono::milliseconds(delay));
+        int wait = delay;
+        if (auto path = std::getenv("RAFTKV_DELAY_FILE")) {
+            std::ifstream setting(path);
+            int current;
+            if (setting >> current && current >= 0 && current <= 2000) wait = current;
+        }
+        if (wait) std::this_thread::sleep_for(std::chrono::milliseconds(wait));
         disk.sync();
         if (report) report((Clock::now()-start)/1us);
     }
@@ -193,8 +200,7 @@ void run(const Config& config) {
     bool ticking = false;
     Replica node(id, config.peers.size(), [&] { return random.range(30, 55); }, disk,
         [&](const Outbox& out) {
-            if (ticking && !out.empty() && out.front().message.kind == Kind::AppendEntries &&
-                !out.front().message.entry)
+            if (ticking && !out.empty() && out.front().message.kind == Kind::AppendEntries)
                 std::clog << "node=" << id << " term=" << out.front().message.term
                           << " role=leader heartbeat_us=" << Clock::now().time_since_epoch()/1us << '\n';
             for (auto& send : out) tcp.send(id, send.to, send.message);

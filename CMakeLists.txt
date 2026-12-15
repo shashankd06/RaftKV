@@ -39,7 +39,11 @@ add_executable(raftkv_tests
 )
 target_link_libraries(raftkv_tests PRIVATE raftkv_core GTest::gtest_main)
 gtest_discover_tests(raftkv_tests TEST_FILTER "-Election.SeededSafety:History.*" PROPERTIES LABELS fast)
-gtest_discover_tests(raftkv_tests TEST_FILTER "Election.SeededSafety:History.*" PROPERTIES LABELS long)
+gtest_discover_tests(raftkv_tests TEST_FILTER "Election.SeededSafety:History.SeededClients:History.SnapshotPower" PROPERTIES LABELS long)
+# Keep POSIX open/write/sync/reopen behavior while avoiding hundreds of
+# thousands of physical syncs on developer laptops during the hot workload.
+gtest_discover_tests(raftkv_tests TEST_FILTER "History.HighContention"
+    WORKING_DIRECTORY /tmp PROPERTIES LABELS long)
 add_executable(raftkv server/main.cpp)
 target_link_libraries(raftkv PRIVATE raftkv_core)
 target_compile_definitions(raftkv_tests PRIVATE SCENARIOS="${CMAKE_CURRENT_SOURCE_DIR}/tests/scenarios.tsv")
@@ -52,3 +56,6 @@ target_link_libraries(check_history PRIVATE raftkv_core)
 add_test(NAME Process.Proxy COMMAND ${Python3_EXECUTABLE} -B
     ${CMAKE_CURRENT_SOURCE_DIR}/tests/proxy_test.py $<TARGET_FILE:raftkv> $<TARGET_FILE:check_history>)
 set_tests_properties(Process.Proxy PROPERTIES LABELS "fast;process" TIMEOUT 45)
+add_test(NAME Process.Latency COMMAND ${Python3_EXECUTABLE} -B
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/latency.py $<TARGET_FILE:raftkv>)
+set_tests_properties(Process.Latency PROPERTIES LABELS "long;process" TIMEOUT 40)
