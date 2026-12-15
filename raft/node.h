@@ -33,6 +33,7 @@ struct Message {
     std::optional<Entry> entry;
     Counter readId = 0;
     std::string snapshot;
+    Counter compactedTo = 0; // Append rejection hint only.
 };
 struct Send { int to; Message message; };
 using Outbox = std::vector<Send>;

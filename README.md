@@ -105,7 +105,7 @@ cmp build/42-a.trace build/42-b.trace
 Each trace line begins with a logical tick and event. State fields are
 node, role, term, vote, last index and applied index. Packet fields are endpoints,
 message kind, term, token, grant flag, index, log term, leader commit,
-entry term and command, read round and snapshot CRC. Enum values follow declaration
+entry term and command, read round, snapshot CRC and compaction hint. Enum values follow declaration
 order in node.h. Run the same loop with `History.SeededClients` and different filenames
 to compare client histories. Both trace files can contain raw binary
 command bytes. CI compares each digest between GCC and Clang/libc++.

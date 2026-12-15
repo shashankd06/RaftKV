@@ -21,7 +21,7 @@ cases = [
      "bool Node::upToDate(const Message& msg) const { return true;", chaos),
     ("current-term commit", "if (hard.at(index).term != hard.term) continue;",
      "", chaos),
-    ("previous index/term", "if (msg.index < hard.base || msg.index > last() || hard.at(msg.index).term != msg.logTerm)",
+    ("previous index/term", "if (msg.index > last() || hard.at(msg.index).term != msg.logTerm)",
      "if (false)", chaos),
     ("conflict-only truncation", "Counter end = msg.index;",
      "Counter end = msg.index; hard.log.resize(end - hard.base + 1);", chaos),

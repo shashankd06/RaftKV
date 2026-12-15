@@ -380,7 +380,9 @@ during WAL replacement. Local votes never travel in InstallSnapshot.
 **Replication.** Raft section 7 permits replacing the prefix with its
 last index and term. Absolute indexes stay unchanged. Entry zero in the
 retained vector now holds the boundary term. A regular AppendEntries
-below it is rejected. A leader whose next index falls at or below its
+below it is rejected with the follower's boundary as a retry hint. This
+prevents a lost success reply from stranding a peer after compaction.
+Only a successful probe can advance the confirmed match index. A leader whose next index falls at or below its
 own boundary sends a whole snapshot. A follower acknowledges a duplicate
 or older committed prefix without replacing anything. A newer install
 keeps a suffix only on an exact index and term match, replaces both maps

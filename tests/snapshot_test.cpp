@@ -260,4 +260,30 @@ TEST(Snapshot, Soak) {
     EXPECT_LT(maxBytes, 1024u);
     EXPECT_EQ(node.state().base, 20000u);
 }
+
+// The follower can compact one slot ahead of the leader's match estimate
+// when it receives a committed entry but its success reply is dropped.
+TEST(Snapshot, LostAckAtFollowerBoundary) {
+    SCOPED_TRACE("seed 810");
+    Node leader(0, 3, [] { return 20; });
+    Node follower(2, 3, [] { return 20; });
+    for (int i = 0; i < 20; ++i) leader.tick();
+    leader.receive(1, {Kind::PreVoteReply,0,1,true});
+    leader.receive(1, {Kind::VoteReply,1,0,true});
+    leader.receive(1, {Kind::AppendReply,1,20,true,1});
+    auto behind = leader.propose(encode({"INCR","x"})).at(1).message;
+    follower.receive(0, behind); // Successful reply is lost.
+    follower.takeCommitted();
+    follower.compact(1, Machine{}.snapshot(1,1));
+    auto rejection = follower.receive(0, behind).at(0).message;
+    ASSERT_FALSE(rejection.granted);
+    auto retry = leader.receive(2, rejection);
+    ASSERT_EQ(retry.size(), 1u);
+    EXPECT_EQ(leader.commitIndex(), 1u);
+    ASSERT_EQ(retry.front().message.index, 1u);
+    auto success = follower.receive(0, retry.front().message).at(0).message;
+    ASSERT_TRUE(success.granted);
+    leader.receive(2, success);
+    EXPECT_EQ(leader.commitIndex(), 2u);
+}
 } // namespace raftkv

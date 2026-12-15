@@ -211,7 +211,11 @@ Outbox Node::append(int from, const Message& msg) {
         reply.granted = true;
         return {{from, reply}};
     }
-    if (msg.index < hard.base || msg.index > last() || hard.at(msg.index).term != msg.logTerm)
+    if (msg.index < hard.base) {
+        reply.compactedTo = hard.base;
+        return {{from, reply}};
+    }
+    if (msg.index > last() || hard.at(msg.index).term != msg.logTerm)
         return {{from, reply}};
 
     // A delayed shorter RPC proves only its own prefix. It cannot erase or
@@ -240,6 +244,13 @@ Outbox Node::acknowledge(int from, const Message& msg) {
         return {};
     }
     if (!msg.granted) {
+        // The follower may have compacted after a lost success reply.
+        // Probe its boundary, but never advance matched on a rejection.
+        if (msg.index == next[from] - 1 && msg.compactedTo > msg.index &&
+            msg.compactedTo <= last()) {
+            next[from] = msg.compactedTo + 1;
+            return {{from, appendFor(from)}};
+        }
         // Ignore delayed failures for probes already superseded by success.
         if (msg.index == next[from] - 1 && msg.index > matched[from]) {
             --next[from];

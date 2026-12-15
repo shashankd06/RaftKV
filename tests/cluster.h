@@ -271,7 +271,7 @@ private:
     void packet(const char* event, int from, int to, const Message& msg) {
         log(event, from, to, int(msg.kind), msg.term, msg.token, msg.granted,
             msg.index, msg.logTerm, msg.leaderCommit, msg.entry ? msg.entry->term : 0,
-            msg.entry ? msg.entry->command : "-", msg.readId, crc32(msg.snapshot));
+            msg.entry ? msg.entry->command : "-", msg.readId, crc32(msg.snapshot), msg.compactedTo);
     }
 
     template<class Action>
