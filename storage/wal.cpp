@@ -85,10 +85,18 @@ std::string generation(Counter base) {
 }
 
 void publish(File& disk, std::string_view bytes, bool snapshot) {
+    auto point = [&](const char* step) {
+        if (disk.boundary) disk.boundary(snapshot, step);
+    };
+    point("before write");
     disk.stage(bytes);
+    point("after write");
     disk.syncTemp();
+    point("after file sync");
     disk.replace(snapshot);
+    point("after rename");
     disk.syncDirectory();
+    point("after directory sync");
 }
 } // namespace
 

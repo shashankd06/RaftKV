@@ -159,4 +159,105 @@ TEST(Snapshot, InstallReplacesBothMaps) {
     api.refresh();
     EXPECT_EQ(api.image(), b.snapshot(3,2));
 }
+
+TEST(Snapshot, PowerLoss) {
+    SCOPED_TRACE("seed 807");
+    // Two atomic replacements, each with four before/after pairs. A rename
+    // whose directory sync was interrupted may resolve to either name.
+    int cuts = 0;
+    for (bool install : {false, true}) {
+        for (int target = 0; target < 16; ++target) {
+            for (bool keep : {false, true}) {
+                SCOPED_TRACE(target);
+                FaultFile disk;
+                Machine machine;
+                auto set = encode({"SET","x","before"});
+                machine.apply(set);
+                int calls = 0;
+                {
+                    Replica node(0, 3, [] { return 20; }, disk, [](auto&) {});
+                    Service api(node);
+                    node.receive(1, {Kind::AppendEntries,1,0,false,0,0,1,Entry{1,set}});
+                    api.apply(node.takeCommitted().at(0));
+                    disk.point = [&](const char*) {
+                        if (calls++ == target) throw PowerLoss();
+                    };
+                    if (install) {
+                        machine.apply(encode({"SET","x","after"}));
+                        EXPECT_THROW(node.receive(1, snapshot(2, 4, machine)), PowerLoss);
+                    } else {
+                        EXPECT_THROW(api.compact(), PowerLoss);
+                    }
+                    EXPECT_THROW(node.tick(), std::logic_error);
+                }
+                disk.point = [](const char*) {};
+                disk.crash(0, keep);
+                Replica boot(0, 3, [] { return 20; }, disk, [](auto&) {});
+                Service service(boot);
+                bool newImage = target >= 7 || (keep && target >= 5);
+                if (newImage) {
+                    EXPECT_EQ(boot.state().base, install ? 2u : 1u);
+                    EXPECT_EQ(service.image(), machine.snapshot(install ? 2 : 1, install ? 4 : 1));
+                } else {
+                    EXPECT_EQ(boot.state().base, 0u);
+                    EXPECT_EQ(boot.state().at(1).command, set);
+                }
+                // A second restart must replay the new delta exactly once.
+                auto last = boot.state().last();
+                boot.receive(1, {Kind::AppendEntries,6,0,false,last,boot.state().at(last).term,
+                                 last+1,Entry{6,encode({"SET","x","new"})}});
+                disk.crash();
+                Wal again(disk);
+                EXPECT_EQ(again.recovered().log, boot.state().log);
+                EXPECT_EQ(again.recovered().base, boot.state().base);
+                ++cuts;
+            }
+        }
+    }
+    std::cout << "Power cuts: " << cuts << " (creation and install)\n";
+}
+
+TEST(Snapshot, Progress) {
+    SCOPED_TRACE("seed 808");
+    Node leader(0, 3, [] { return 20; });
+    Node lag(2, 3, [] { return 20; });
+    for (int i = 0; i < 20; ++i) leader.tick();
+    leader.receive(1, {Kind::PreVoteReply,0,1,true});
+    leader.receive(1, {Kind::VoteReply,1,0,true});
+    leader.receive(1, {Kind::AppendReply,1,20,true,1});
+    leader.takeCommitted();
+    leader.compact(1, Machine{}.snapshot(1,1));
+    auto msg = leader.propose(encode({"INCR","x"})).at(1).message;
+    ASSERT_EQ(msg.kind, Kind::InstallSnapshot);
+    auto ack = lag.receive(0, msg).at(0).message;
+    auto next = leader.receive(2, ack);
+    ASSERT_EQ(next.size(), 1u);
+    EXPECT_EQ(next.front().message.kind, Kind::AppendEntries);
+    EXPECT_EQ(next.front().message.index, 1u);
+    EXPECT_TRUE(leader.receive(2, ack).empty());
+    auto applied = lag.receive(0, next.front().message).at(0).message;
+    leader.receive(2, applied);
+    EXPECT_EQ(leader.commitIndex(), 2u);
+    EXPECT_EQ(lag.state().last(), 2u);
+}
+
+TEST(Snapshot, Soak) {
+    SCOPED_TRACE("seed 809");
+    FaultFile disk;
+    Replica node(0, 3, [] { return 20; }, disk, [](auto&) {});
+    Service service(node);
+    std::size_t maxBytes = 0, maxLog = 0;
+    for (Counter i = 0; i < 20000; ++i) {
+        auto command = encode({"RAFTKV.REQ","fixed",std::to_string(i+1),"INCR","x"});
+        node.receive(1, {Kind::AppendEntries,1,0,false,i,i ? 1u : 0u,i+1,Entry{1,command}});
+        service.apply(node.takeCommitted().at(0));
+        maxBytes = std::max(maxBytes, disk.bytes.size());
+        maxLog = std::max(maxLog, node.state().log.size()-1);
+        if (service.due(5)) service.compact();
+    }
+    std::cout << "20000 writes, peak entries " << maxLog << ", peak WAL bytes " << maxBytes << '\n';
+    EXPECT_LE(maxLog, 5u);
+    EXPECT_LT(maxBytes, 1024u);
+    EXPECT_EQ(node.state().base, 20000u);
+}
 } // namespace raftkv

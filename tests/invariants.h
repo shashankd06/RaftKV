@@ -22,7 +22,16 @@ public:
             return; // Crash leaves the last durable image in comparisons.
         }
         const auto& state = node->state();
-        const auto& log = state.log;
+        // Expand the certified prefix only inside the oracle. Replicas use
+        // exclusively their own snapshot and WAL to rebuild application state.
+        Log expanded;
+        if (state.base) {
+            if (state.base >= certified.size() || state.log.front().term != certified[state.base].term)
+                fail("uncertified snapshot", id);
+            expanded.assign(certified.begin(), certified.begin() + state.base + 1);
+            expanded.insert(expanded.end(), state.log.begin() + 1, state.log.end());
+        }
+        const auto& log = state.base ? expanded : state.log;
         if (state.term < saved[id].term) fail("term rollback", id);
         if (state.votedFor >= 0) {
             auto prior = votes.emplace(std::make_pair(id, state.term), state.votedFor).first;
@@ -39,6 +48,11 @@ public:
         auto& history = applied[id];
         auto commit = node->commitIndex();
         if (commit < history.size() || commit >= log.size()) fail("commit index", id);
+        if (history.size() < state.base) {
+            if (!std::equal(history.begin(), history.end(), certified.begin() + 1))
+                fail("snapshot changed applied prefix", id);
+            history.assign(certified.begin() + 1, certified.begin() + state.base + 1);
+        }
         auto ready = node->takeCommitted();
         for (const auto& entry : ready) {
             history.push_back(entry);

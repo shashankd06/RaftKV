@@ -6,6 +6,8 @@ namespace raftkv {
 
 // One writer per WAL. All operations either finish or throw.
 struct File {
+    // Optional observer for process interruption during atomic replacement.
+    std::function<void(bool, const char*)> boundary;
     virtual std::string readSnapshot() = 0;
     virtual void stage(std::string_view bytes) = 0;
     virtual void syncTemp() = 0;

@@ -17,6 +17,9 @@ class Service {
 public:
     explicit Service(Replica& node) : node(node) { refresh(); }
     void refresh();
+    bool due(Counter threshold) const {
+        return threshold && applied >= node.state().base + threshold;
+    }
     void compact();
     std::string image() const;
     Ticket start(const Args& args);

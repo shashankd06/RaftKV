@@ -21,6 +21,7 @@ struct Directory {
 };
 
 struct Stats {
+    Counter snapshots = 0, installs = 0, sent = 0, crashes = 0, postHits = 0;
     Counter unknown = 0, retries = 0, hits = 0, reads = 0, changes = 0, events = 0;
 };
 
@@ -55,7 +56,10 @@ struct Clients {
         }
         op.response = ++time;
         op.reply = result->reply;
-        if (attempt.retry && result->duplicate) ++stats.hits;
+        if (attempt.retry && result->duplicate) {
+            ++stats.hits;
+            if (cluster.covered(attempt.id, op.args)) ++stats.postHits;
+        }
         if (op.args.front() == "GET") ++stats.reads;
         cluster.log("response", op.invocation, time, op.reply, result->duplicate);
     }
@@ -159,6 +163,7 @@ void histories(bool hot) {
                 Directory directory;
                 int size = seed % 2 ? 5 : 3;
                 Cluster c(size, seed, trace.is_open() ? &trace : nullptr, directory.path);
+                c.threshold = 5;
                 SplitMix64 random(seed + 4);
                 Clients clients{c, stats};
                 auto initialUnknown = stats.unknown;
@@ -178,6 +183,8 @@ void histories(bool hot) {
                 auto blocked = clients.begin(leader, {"GET","x"});
                 c.run(6);
                 ASSERT_FALSE(c.poll(leader, blocked.ticket)) << "read before apply";
+                c.compact(leader);
+                ASSERT_EQ(c.base(leader), 1u);
                 c.resumeApply();
                 clients.finish(pending);
                 clients.finish(blocked);
@@ -194,10 +201,47 @@ void histories(bool hot) {
                 clients.finish(lost, true);
                 clients.finish(read);
 
+                // Hold one follower behind a generation. Alternate crashes
+                // during local creation on a second follower and remote install.
+                int lag = (leader + 1) % size;
+                c.isolate(lag);
+                c.cutNode = seed % 2 ? (leader + 2) % size : lag;
+                c.cutPoint = (seed / 2) % 10;
+                for (int batch = 0; batch < 4; ++batch) {
+                    auto a = clients.begin(leader, {"INCR","visits"});
+                    auto b = clients.begin(leader, {"SET","x",std::to_string(batch)});
+                    c.run(10);
+                    clients.finish(a);
+                    clients.finish(b);
+                    ASSERT_TRUE(clients.history[a.op].response);
+                    ASSERT_TRUE(clients.history[b.op].response);
+                }
+                c.net.heal();
+                c.run(45);
+                ASSERT_EQ(c.snapshotCrashes, 1u);
+                ASSERT_GT(c.base(lag), 0u);
+                ASSERT_EQ(c.image(lag), c.image(leader));
+                ASSERT_GT(c.sent, 0u);
+                auto saved = clients.begin(leader, req, true);
+                c.run(10);
+                clients.finish(saved);
+                ASSERT_TRUE(clients.history.back().response);
+
+                // Deliver a duplicate install after a newer entry has applied.
+                ASSERT_TRUE(c.delayedInstall);
+                auto duplicate = *c.delayedInstall;
+                ASSERT_EQ(duplicate.to, lag);
+                ASSERT_LT(duplicate.message.index, c.applied[lag].size());
+                c.net.send(leader, lag, duplicate.message);
+                c.run(4);
+                ASSERT_EQ(c.image(lag), c.image(leader));
+
                 // Kill the leader with a concurrent batch in flight. Timed-out
                 // plain calls and each plain retry are independent operations.
                 c.net.configure({random.range(8, 25), 30, 1, 5});
-                auto plain = clients.begin(leader, {"INCR","visits"});
+                Args ambiguous = hot ? Args{"RAFTKV.REQ","hot-crash","1","INCR","visits"}
+                                     : Args{"INCR","visits"};
+                auto plain = clients.begin(leader, ambiguous);
                 auto other = clients.begin(leader, {"RAFTKV.REQ","other","1","SET","x","5"});
                 c.run(random.range(1, 5));
                 clients.finish(plain, true);
@@ -211,7 +255,7 @@ void histories(bool hot) {
                 c.restart(leader);
                 c.run(20);
                 auto retry = clients.begin(replacement, req, true);
-                auto again = clients.begin(replacement, {"INCR","visits"}, true);
+                auto again = clients.begin(replacement, ambiguous, true);
                 c.run(15);
                 clients.finish(retry);
                 clients.finish(again);
@@ -268,6 +312,7 @@ void histories(bool hot) {
                     clients.finish(retryOp);
                     ASSERT_TRUE(clients.history.back().response);
                 }
+                ASSERT_EQ(remaining, hot ? 0u : 1u);
                 unresolved += remaining;
                 ASSERT_EQ(clients.active, 0u);
                 ASSERT_EQ(clients.keys.size(), 2u);
@@ -287,6 +332,10 @@ void histories(bool hot) {
                     previous = id;
                 }
                 stats.events += c.events;
+                stats.snapshots += c.snapshots;
+                stats.installs += c.installs;
+                stats.sent += c.sent;
+                stats.crashes += c.snapshotCrashes;
                 counts.push_back(int(clients.history.size()));
                 auto start = std::chrono::steady_clock::now();
                 bool valid = linearizable(clients.history);
@@ -304,6 +353,10 @@ void histories(bool hot) {
         exercise();
     }
     if (counts.empty()) return;
+    if (metrics.is_open()) {
+        metrics.close();
+        ASSERT_TRUE(metrics.good());
+    }
     if (trace.is_open()) {
         trace.close();
         ASSERT_TRUE(trace.good());
@@ -316,6 +369,9 @@ void histories(bool hot) {
               << "\nKeys: 2 max in flight: " << maxPeak << " unresolved writes: " << unresolved
               << "\nRetries: " << stats.retries << "\nDedup hits on retries: " << stats.hits
               << "\nReadIndex GETs: " << stats.reads << "\nLeader changes: " << stats.changes
+              << "\nSnapshots: " << stats.snapshots << " sent: " << stats.sent
+              << " installed: " << stats.installs << " interrupted: " << stats.crashes
+              << " post-snapshot dedup: " << stats.postHits
               << "\nInvariant checks: " << stats.events
               << "\nChecker only (ns): " << checkerTime.count() << '\n';
     EXPECT_GE(stats.hits, n);

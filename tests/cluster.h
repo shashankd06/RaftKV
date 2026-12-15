@@ -88,6 +88,14 @@ public:
             disks[id] = std::make_unique<DiskFile>(directory + "/" + std::to_string(id));
             file = disks[id].get();
         }
+        file->boundary = [this, id](bool snapshot, const char* step) {
+            log("file", id, snapshot, step);
+            if (id == cutNode && cutPoint-- == 0) {
+                cutNode = -1;
+                ++snapshotCrashes;
+                throw PowerLoss();
+            }
+        };
         nodes[id] = std::make_unique<Replica>(id, size, [this, id] {
             int timeout = timers.range(15, 30);
             log("timeout", id, timeout);
@@ -115,6 +123,7 @@ public:
         });
         if (disks[id]) services[id] = std::make_unique<Service>(*nodes[id]);
         check(id, nodes[id].get());
+        if (services[id] && base(id)) verifyImage(id);
         net.restart(id);
         recovering = false;
     }
@@ -126,6 +135,34 @@ public:
         selected = target;
     }
 
+    std::optional<Send> delayedInstall;
+    bool covered(int id, const Args& args) const {
+        auto& state = nodes[id]->state();
+        if (!state.base) return false;
+        auto copy = Machine::restore(state.snapshot, state.base, state.log.front().term);
+        return copy.apply(encode(args)).duplicate;
+    }
+    int cutNode = -1, cutPoint = 0;
+    Counter threshold = 0, snapshots = 0, installs = 0, sent = 0, snapshotCrashes = 0;
+    Counter base(int id) const { return nodes[id]->state().base; }
+    std::string image(int id) const { return services[id]->image(); }
+    void verifyImage(int id) {
+        Machine expected;
+        for (Counter i = 0; i < base(id); ++i) expected.apply(applied[id].at(i).command);
+        auto& state = nodes[id]->state();
+        if (expected.snapshot(state.base, state.log.front().term) != state.snapshot ||
+            image(id) != state.snapshot) throw std::logic_error("snapshot differs from applied state");
+    }
+    void compact(int id) {
+        auto before = base(id);
+        services[id]->compact();
+        if (base(id) != before) {
+            ++snapshots;
+            check(id, nodes[id].get());
+            verifyImage(id);
+            log("compact", id, base(id), crc32(image(id)));
+        }
+    }
     bool armed = false;
     int powerCuts[4]{};
     Counter images[6]{};
@@ -226,7 +263,7 @@ private:
         ++events;
         for (int i = 0; i < size; ++i) {
             if (nodes[i] && (nodes[i]->commitIndex() != applied[i].size() ||
-                             nodes[i]->state().log.size() != saved[i].log.size()))
+                             nodes[i]->state().last() != saved[i].last()))
                 throw std::logic_error("unobserved network transition");
         }
     }
@@ -234,14 +271,23 @@ private:
     void packet(const char* event, int from, int to, const Message& msg) {
         log(event, from, to, int(msg.kind), msg.term, msg.token, msg.granted,
             msg.index, msg.logTerm, msg.leaderCommit, msg.entry ? msg.entry->term : 0,
-            msg.entry ? msg.entry->command : "-", msg.readId);
+            msg.entry ? msg.entry->command : "-", msg.readId, crc32(msg.snapshot));
     }
 
     template<class Action>
     void execute(int id, Action action) {
         published.clear();
         try {
+            auto prior = base(id);
             action();
+            if (services[id]) services[id]->refresh();
+            check(id, nodes[id].get());
+            if (base(id) != prior) {
+                ++installs;
+                verifyImage(id);
+                log("install", id, base(id), crc32(image(id)));
+            }
+            if (services[id] && services[id]->due(threshold)) compact(id);
         } catch (const PowerLoss&) {
             auto& file = files[id];
             int unsynced = int(file.bytes.size() - file.stable.size());
@@ -251,10 +297,13 @@ private:
             restart(id);
             return;
         }
-        check(id, nodes[id].get());
         log("state", id, int(nodes[id]->role()), term(id), saved[id].votedFor,
             saved[id].log.size() - 1, applied[id].size());
         for (const auto& send : published) {
+            if (send.message.kind == Kind::InstallSnapshot) {
+                ++sent;
+                delayedInstall = send;
+            }
             packet("send", id, send.to, send.message);
             net.send(id, send.to, send.message);
         }
