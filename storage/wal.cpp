@@ -1,4 +1,5 @@
 #include "storage/wal.h"
+#include "storage/codec.h"
 #include <algorithm>
 #include <array>
 #include <limits>
@@ -25,22 +26,7 @@ std::uint32_t crc32(std::string_view bytes) {
 namespace {
 // Little-endian, independent of the host ABI. Length and its complement
 // prevent a damaged length in the middle from masquerading as a short tail.
-void put(std::string& bytes, Counter value, unsigned width) {
-    for (unsigned i = 0; i < width; ++i) {
-        bytes.push_back(static_cast<char>(value & 255));
-        value >>= 8;
-    }
-}
-
-Counter get(std::string_view& bytes, unsigned width) {
-    if (bytes.size() < width) throw std::runtime_error("short WAL field");
-    Counter result = 0;
-    for (unsigned i = 0; i < width; ++i)
-        result |= Counter(static_cast<unsigned char>(bytes[i])) << (8 * i);
-    bytes.remove_prefix(width);
-    return result;
-}
-
+using namespace codec;
 void replay(HardState& state, std::string_view payload) {
     auto term = get(payload, 8);
     auto vote = get(payload, 4);

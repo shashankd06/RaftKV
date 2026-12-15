@@ -19,6 +19,8 @@ bool isWrite(const Args& args);
 
 class Machine {
 public:
+    std::string snapshot(std::uint64_t index, std::uint64_t term) const;
+    static Machine restore(std::string_view bytes, std::uint64_t index, std::uint64_t term);
     Result apply(std::string_view bytes);
     std::string read(const Args& args) const;
 private:

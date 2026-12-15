@@ -1,4 +1,6 @@
 #include "kv/machine.h"
+#include "storage/codec.h"
+#include <algorithm>
 #include <charconv>
 #include <limits>
 #include <stdexcept>
@@ -119,5 +121,58 @@ Result Machine::apply(std::string_view bytes) {
     auto reply = execute(inner);
     sessions[args[1]] = {id, std::move(inner), reply};
     return {reply};
+}
+
+template<class Table>
+static Args sortedNames(const Table& table) {
+    Args names;
+    for (const auto& item : table) names.push_back(item.first);
+    std::sort(names.begin(), names.end());
+    return names;
+}
+
+std::string Machine::snapshot(Counter index, Counter term) const {
+    using namespace codec;
+    std::string bytes = "KV01";
+    put(bytes, index);
+    put(bytes, term);
+    put(bytes, values.size());
+    for (const auto& name : sortedNames(values)) {
+        field(bytes, name);
+        field(bytes, values.at(name));
+    }
+    put(bytes, sessions.size());
+    for (const auto& client : sortedNames(sessions)) {
+        const auto& session = sessions.at(client);
+        field(bytes, client);
+        put(bytes, session.id);
+        field(bytes, encode(session.command));
+        field(bytes, session.reply);
+    }
+    return seal(std::move(bytes));
+}
+
+Machine Machine::restore(std::string_view bytes, Counter index, Counter term) {
+    using namespace codec;
+    bytes = checked(bytes);
+    if (bytes.substr(0, 4) != "KV01") throw std::runtime_error("snapshot format");
+    bytes.remove_prefix(4);
+    if (get(bytes) != index || get(bytes) != term) throw std::runtime_error("snapshot boundary");
+    Machine fresh;
+    for (auto n = get(bytes); n; --n) {
+        auto key = field(bytes);
+        if (!fresh.values.emplace(key, field(bytes)).second) throw std::runtime_error("duplicate key");
+    }
+    for (auto n = get(bytes); n; --n) {
+        auto client = field(bytes);
+        Session session{get(bytes), {}, {}};
+        if (!decode(field(bytes), session.command) || !validate(session.command).empty() ||
+            !writeVerb(session.command.front())) throw std::runtime_error("bad session");
+        session.reply = field(bytes);
+        if (!fresh.sessions.emplace(client, std::move(session)).second)
+            throw std::runtime_error("duplicate client");
+    }
+    if (!bytes.empty()) throw std::runtime_error("trailing snapshot data");
+    return fresh;
 }
 } // namespace raftkv
