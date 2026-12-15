@@ -15,7 +15,10 @@ using Ticket = std::shared_ptr<Request>;
 // Tickets belong to one replica lifetime. The driver discards them on crash.
 class Service {
 public:
-    explicit Service(Replica& node) : node(node) {}
+    explicit Service(Replica& node) : node(node) { refresh(); }
+    void refresh();
+    void compact();
+    std::string image() const;
     Ticket start(const Args& args);
     std::optional<Result> poll(const Ticket& ticket);
     void cancel(const Ticket& ticket);

@@ -12,7 +12,7 @@ retry = "return {last.reply, true};"
 cases = [
     ("local read", api, "auto status = node.pollRead(ticket->round, applied);",
      "auto status = ReadStatus::Ready;", "Read.RequiresFreshRound", 713),
-    ("skip current-term commit", core, " || hard.log[committed].term != hard.term",
+    ("skip current-term commit", core, " || hard.at(committed).term != hard.term",
      "", "Read.NeedsCurrentTerm", 711),
     ("accept earlier ack", core, "if (round != reads.end()) round->second.replies.insert(from);",
      "for (auto& item : reads) item.second.replies.insert(from);", "Read.RequiresFreshRound", 713),

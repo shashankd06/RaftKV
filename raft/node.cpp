@@ -7,6 +7,7 @@ namespace raftkv {
 
 Node::Node(int id, int size, Timeout draw, HardState recovered)
     : id(id), size(size), draw(std::move(draw)), hard(std::move(recovered)) {
+    committed = delivered = hard.base;
     if (hard.log.empty()) throw std::invalid_argument("invalid recovery");
     if ((size != 3 && size != 5) || id < 0 || id >= size)
         throw std::invalid_argument("expected a member of a 3 or 5 voter group");
@@ -122,6 +123,13 @@ Outbox Node::receive(int from, Message msg) {
             if (votes.size() > size / 2) return lead();
         }
         break;
+    case Kind::InstallSnapshot:
+        if (sameTerm) return install(from, msg);
+        return {{from, {Kind::SnapshotReply, hard.term, msg.token}}};
+    case Kind::SnapshotReply:
+        if (sameTerm && current == Role::Leader && msg.granted)
+            return acknowledge(from, msg);
+        break;
     case Kind::AppendEntries:
         if (sameTerm) return append(from, msg);
         return {{from, {Kind::AppendReply, hard.term, msg.token, false, msg.index}}};
@@ -147,8 +155,13 @@ Outbox Node::propose(std::string command) {
 
 Message Node::appendFor(int peer) const {
     Counter prev = next[peer] - 1;
-    Message msg{Kind::AppendEntries, hard.term, now, false, prev, hard.log[prev].term, committed};
-    if (prev < last()) msg.entry = hard.log[prev + 1];
+    if (prev < hard.base) {
+        Message snapshot{Kind::InstallSnapshot, hard.term, now, false, hard.base, hard.log.front().term};
+        snapshot.snapshot = hard.snapshot;
+        return snapshot;
+    }
+    Message msg{Kind::AppendEntries, hard.term, now, false, prev, hard.at(prev).term, committed};
+    if (prev < last()) msg.entry = hard.at(prev + 1);
     return msg;
 }
 
@@ -159,12 +172,46 @@ Outbox Node::replicate() const {
     return out;
 }
 
+void Node::compact(Counter index, std::string image) {
+    if (index <= hard.base || index > delivered || image.empty())
+        throw std::logic_error("invalid compaction boundary");
+    hard.log.erase(hard.log.begin(), hard.log.begin() + (index - hard.base));
+    hard.log.front().command.clear();
+    hard.base = index;
+    hard.snapshot = std::move(image);
+}
+
+Outbox Node::install(int from, const Message& msg) {
+    follow(msg.term);
+    knownLeader = from;
+    heardLeader = true;
+    // Section 7. Already committed implies the same prefix, so even a
+    // delayed duplicate can safely acknowledge its original index.
+    if (msg.index > committed) {
+        if (msg.index <= last() && hard.at(msg.index).term == msg.logTerm) {
+            hard.log.erase(hard.log.begin(), hard.log.begin() + (msg.index - hard.base));
+            hard.log.front().command.clear();
+        } else {
+            hard.log.assign(1, Entry{msg.logTerm, ""});
+        }
+        hard.base = committed = delivered = msg.index;
+        hard.snapshot = msg.snapshot;
+    }
+    return {{from, {Kind::SnapshotReply, hard.term, msg.token, true, msg.index}}};
+}
+
 Outbox Node::append(int from, const Message& msg) {
     follow(msg.term);
     knownLeader = from;
     heardLeader = true;
     Message reply{Kind::AppendReply, hard.term, msg.token, false, msg.index};
-    if (msg.index > last() || hard.log[msg.index].term != msg.logTerm)
+    // A read probe proves contact only. It cannot match or commit a log slot.
+    if (msg.readId && !msg.entry && !msg.index && !msg.leaderCommit) {
+        reply.readId = msg.readId;
+        reply.granted = true;
+        return {{from, reply}};
+    }
+    if (msg.index < hard.base || msg.index > last() || hard.at(msg.index).term != msg.logTerm)
         return {{from, reply}};
 
     // A delayed shorter RPC proves only its own prefix. It cannot erase or
@@ -172,9 +219,9 @@ Outbox Node::append(int from, const Message& msg) {
     Counter end = msg.index;
     if (msg.entry) {
         ++end;
-        if (end <= last() && hard.log[end].term != msg.entry->term) {
+        if (end <= last() && hard.at(end).term != msg.entry->term) {
             if (end <= committed) throw std::logic_error("committed conflict");
-            hard.log.resize(end);
+            hard.log.resize(end - hard.base);
         }
         if (end > last()) hard.log.push_back(*msg.entry);
     }
@@ -209,7 +256,7 @@ Outbox Node::acknowledge(int from, const Message& msg) {
 
 Outbox Node::beginRead(Counter& context) {
     context = 0;
-    if (current != Role::Leader || hard.log[committed].term != hard.term) return {};
+    if (current != Role::Leader || hard.at(committed).term != hard.term) return {};
     // The heartbeat proves leadership only. Use the common sentinel and
     // advertise no additional commitment or follower replication progress.
     context = ++nextRead;
@@ -235,7 +282,7 @@ ReadStatus Node::pollRead(Counter context, Counter applied) {
 void Node::advanceCommit() {
     for (Counter index = last(); index > committed; --index) {
         // Figure 8: an older entry on a majority can still be overwritten.
-        if (hard.log[index].term != hard.term) continue;
+        if (hard.at(index).term != hard.term) continue;
         int copies = 1;
         for (int peer = 0; peer < size; ++peer)
             if (peer != id && matched[peer] >= index) ++copies;
@@ -248,7 +295,7 @@ void Node::advanceCommit() {
 
 std::vector<Entry> Node::takeCommitted() {
     std::vector<Entry> ready;
-    while (delivered < committed) ready.push_back(hard.log[++delivered]);
+    while (delivered < committed) ready.push_back(hard.at(++delivered));
     return ready;
 }
 

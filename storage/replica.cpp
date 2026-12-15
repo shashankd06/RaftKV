@@ -1,5 +1,6 @@
 #include "storage/replica.h"
 #include <stdexcept>
+#include "storage/codec.h"
 #include <utility>
 
 namespace raftkv {
@@ -39,6 +40,14 @@ void Replica::cancelRead(Counter context) {
     core.cancelRead(context);
 }
 
+void Replica::compact(Counter index, std::string image) {
+    requireReady();
+    blocked = true;
+    core.compact(index, std::move(image));
+    wal.persist(state());
+    blocked = false;
+}
+
 void Replica::tick() {
     requireReady();
     blocked = true;
@@ -48,6 +57,13 @@ void Replica::tick() {
 void Replica::receive(int from, const Message& message) {
     requireReady();
     blocked = true;
+    if (message.kind == Kind::InstallSnapshot) {
+        auto payload = codec::checked(message.snapshot);
+        if (payload.substr(0, 4) != "KV01") throw std::runtime_error("bad snapshot");
+        payload.remove_prefix(4);
+        if (codec::get(payload) != message.index || codec::get(payload) != message.logTerm)
+            throw std::runtime_error("invalid snapshot metadata");
+    }
     finish(core.receive(from, message));
 }
 

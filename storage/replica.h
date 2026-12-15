@@ -9,6 +9,7 @@ class Replica {
 public:
     using Publish = std::function<void(const Outbox&)>;
     Replica(int id, int size, Node::Timeout timeout, File& file, Publish publish);
+    void compact(Counter index, std::string image);
     void tick();
     Counter beginRead();
     ReadStatus pollRead(Counter context, Counter applied);

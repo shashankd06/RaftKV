@@ -11,7 +11,7 @@ namespace raftkv {
 
 using Counter = std::uint64_t;
 enum class Role { Follower, PreCandidate, Candidate, Leader };
-enum class Kind { PreVote, PreVoteReply, RequestVote, VoteReply, AppendEntries, AppendReply };
+enum class Kind { PreVote, PreVoteReply, RequestVote, VoteReply, AppendEntries, AppendReply, InstallSnapshot, SnapshotReply };
 
 struct Entry {
     Counter term;
@@ -32,6 +32,7 @@ struct Message {
     Counter leaderCommit = 0;
     std::optional<Entry> entry;
     Counter readId = 0;
+    std::string snapshot;
 };
 struct Send { int to; Message message; };
 using Outbox = std::vector<Send>;
@@ -53,6 +54,7 @@ public:
     static constexpr int heartbeatInterval = 3;
 
     Node(int id, int size, Timeout draw, HardState recovered = {});
+    void compact(Counter index, std::string image);
     Outbox tick();
     Outbox receive(int from, Message msg);
     int leaderHint() const { return knownLeader; }
@@ -71,10 +73,11 @@ private:
     Outbox broadcast(Message msg) const;
     Outbox startElection();
     Outbox lead();
-    Counter last() const { return hard.log.size() - 1; }
+    Counter last() const { return hard.last(); }
     bool upToDate(const Message& msg) const;
     Message appendFor(int peer) const;
     Outbox replicate() const;
+    Outbox install(int from, const Message& msg);
     Outbox append(int from, const Message& msg);
     Outbox acknowledge(int from, const Message& msg);
     void advanceCommit();
